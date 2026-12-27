@@ -10,6 +10,7 @@ let packagesTargetId = null;
 let appState = [];
 let packagesSettings = {};
 const openedTargets = new Map(); // targetId -> { tabId, title, url, devToolsUrl }
+let savedInspectors;
 const openingTargets = new Set();
 const dismissedTargets = new Set();
 let lingeringTabs = []; // DevTools kept open after the target disappeared
@@ -61,7 +62,8 @@ let pollingRate;
 let focusLockUntil = 0;
 
 // Load rules and settings on startup
-chrome.storage.local.get(['autoOpenRules', 'hiddenRules', 'hiddenAppRules', 'settings', 'dismissedTargets'], (result) => {
+chrome.storage.local.get(['autoOpenRules', 'hiddenRules', 'hiddenAppRules', 'settings', 'dismissedTargets', 'inspectorTabs'], (result) => {
+    savedInspectors = result.inspectorTabs;
     for (const id of result.dismissedTargets || []) dismissedTargets.add(id);
     if (result.autoOpenRules) autoOpenRules = result.autoOpenRules;
     if (result.hiddenRules) hiddenRules = result.hiddenRules;
@@ -110,6 +112,22 @@ async function findAndConnectToPackages() {
             }
         }
 
+        // A worker restart loses the live map, including tabs opened manually.
+        if (savedInspectors?.length) {
+            const saved = savedInspectors;
+            savedInspectors = null;
+            const tabs = await chrome.tabs.query({ url: DASHBOARD_URL + 'devtools/*' });
+            for (const [id, tabId] of saved) {
+                const target = targets.find(t => t.id === id);
+                if (!target) continue;
+                const devToolsUrl = getDevToolsUrl(target.devtoolsFrontendUrl);
+                if (tabs.some(tab => tab.id === tabId && tab.url === devToolsUrl)) {
+                    openedTargets.set(id, { tabId, title: target.title, url: target.url, devToolsUrl });
+                }
+            }
+            broadcastOpenedTargets();
+        }
+
         // 2. Handle Auto-Open Rules & Auto-Close
         checkAutoOpenRules(targets);
 
@@ -148,6 +166,7 @@ async function openDevToolsTab(target, active) {
             await chrome.tabs.update(tab.id, { active: true });
         }
         if (active) chrome.windows.update(tab.windowId, { focused: true });
+        if (openedTargets.get(id)?.tabId === tab.id) return;
         openedTargets.set(id, { tabId: tab.id, title, url, devToolsUrl });
         broadcastOpenedTargets();
     } finally {
@@ -333,6 +352,8 @@ function broadcastState() {
 
 function broadcastOpenedTargets() {
     const targets = Array.from(openedTargets.keys());
+    // Keep only IDs on disk. Recheck the live target and exact tab URL before reusing either.
+    chrome.storage.local.set({ inspectorTabs: targets.map(id => [id, openedTargets.get(id).tabId]) });
     chrome.tabs.query({url: DASHBOARD_URL}, (tabs) => {
         for (const tab of tabs) {
             chrome.tabs.sendMessage(tab.id, {

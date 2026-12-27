@@ -7,7 +7,7 @@
 * Fix: The dashboard leaves Overwolf's debugger endpoints and DevTools styles intact
 * Fix: Refresh is disabled for built-in apps that Overwolf does not allow to restart
 * Fix: Refresh sends one change per toggle and leaves the app enabled
-* Fix: Auto-Close works for DevTools opened from an app's Inspect buttons
+* Fix: Auto-Close tracks manually opened DevTools, including after an extension reload
 * Fix: Auto-Open respects manually closed tabs, and DevTools controls leave tabs alone after you navigate away
 * Fix: Polling Rate applies to the dashboard and invalid entries no longer block other settings
 * Fix: The "Update packages now" button works
