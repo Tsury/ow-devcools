@@ -2,8 +2,9 @@
 
 ## [Unreleased]
 * Fix: DevTools opens again on current Overwolf versions, using the copy bundled with Overwolf
-* Fix: What's New opens again, from the button and after an update
+* Fix: What's New opens from the gift button and appears once after a version update
 * Fix: An open dashboard keeps working after the extension updates
+* Fix: The dashboard leaves Overwolf's debugger endpoints and DevTools styles intact
 * Fix: Refresh is disabled for built-in apps that Overwolf does not allow to restart
 * Fix: Auto-Close works for DevTools opened from an app's Inspect buttons
 * Fix: Polling Rate in settings now applies to the dashboard

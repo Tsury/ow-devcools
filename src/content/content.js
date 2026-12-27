@@ -1532,14 +1532,15 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
 function checkChangelog() {
     chrome.storage.local.get('showChangelog', (result) => {
         if (result.showChangelog) {
-            showChangelogModal();
+            showChangelogModal(true);
         }
     });
 }
 
-function showChangelogModal() {
+function showChangelogModal(automatic = false) {
     // The page cannot fetch CHANGELOG.md itself: it is not a web accessible resource
-    chrome.runtime.sendMessage({ type: "GET_CHANGELOG" }, (text) => {
+    chrome.runtime.sendMessage({ type: "GET_CHANGELOG", automatic }, (text) => {
+        if (!text || document.querySelector('.changelog-modal.show')) return;
         renderChangelogModal(parseChangelog(text));
         chrome.storage.local.set({ showChangelog: false });
     });
@@ -1636,10 +1637,10 @@ function renderChangelogModal(releases) {
             <div class="release-header">
                 <div class="release-header-left">
                     <div class="release-version">
-                        v${release.version}
+                        v${escapeHtml(release.version)}
                         ${latestBadge}
                     </div>
-                    <div class="release-date">${release.date}</div>
+                    <div class="release-date">${escapeHtml(release.date)}</div>
                 </div>
                 <div class="release-expand-icon">
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>

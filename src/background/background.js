@@ -3,6 +3,8 @@
 
 importScripts('cdp-scripts.js');
 
+const DASHBOARD_URL = 'http://localhost:54284/';
+let changelogClaimed = false;
 let packagesSocket = null;
 let packagesTargetId = null;
 let appState = [];
@@ -133,7 +135,7 @@ function getDevToolsUrl(devtoolsFrontendUrl) {
 
 function createDevToolsTab(url, active, callback) {
     // Find the main dashboard tab to get its window ID
-    chrome.tabs.query({url: "http://localhost:54284/"}, (tabs) => {
+    chrome.tabs.query({url: DASHBOARD_URL}, (tabs) => {
         let createProperties = { url: url, active: active };
         
         if (tabs.length > 0) {
@@ -420,7 +422,7 @@ function scrapeApps() {
 }
 
 function broadcastState() {
-    chrome.tabs.query({url: "http://localhost:54284/*"}, (tabs) => {
+    chrome.tabs.query({url: DASHBOARD_URL}, (tabs) => {
         for (const tab of tabs) {
             chrome.tabs.sendMessage(tab.id, {
                 type: "APP_STATE", 
@@ -441,7 +443,7 @@ function broadcastState() {
 
 function broadcastOpenedTargets() {
     const targets = Array.from(openedTargets.keys());
-    chrome.tabs.query({url: "http://localhost:54284/*"}, (tabs) => {
+    chrome.tabs.query({url: DASHBOARD_URL}, (tabs) => {
         for (const tab of tabs) {
             chrome.tabs.sendMessage(tab.id, {
                 type: "OPENED_TARGETS_UPDATE", 
@@ -715,6 +717,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true; // Async response
     }
     if (request.type === "GET_CHANGELOG") {
+        // Several dashboards can see the update flag before the first fetch finishes.
+        if (request.automatic && changelogClaimed) {
+            sendResponse(null);
+            return;
+        }
+        changelogClaimed = true;
         fetch(chrome.runtime.getURL('CHANGELOG.md'))
             .then(r => r.text())
             .then(sendResponse);
@@ -810,7 +818,7 @@ function focusMainTab() {
     // do not steal focus back to the main tab.
     if (Date.now() < focusLockUntil) return;
 
-    chrome.tabs.query({url: "http://localhost:54284/"}, (tabs) => {
+    chrome.tabs.query({url: DASHBOARD_URL}, (tabs) => {
         if (tabs.length > 0) {
             const tab = tabs[0];
             chrome.tabs.update(tab.id, { active: true });
@@ -893,38 +901,31 @@ function identifyOverwolfWindows(targets) {
 }
 
 // Show Release Notes on Update
-chrome.runtime.onInstalled.addListener((details) => {
-    if (details.reason === 'update') {
-        chrome.storage.local.set({ showChangelog: true }, () => {
-            // An update disconnects open dashboards from the extension, so load them again
-            chrome.tabs.query({url: "http://localhost:54284/"}, (tabs) => {
-                tabs.forEach(tab => chrome.tabs.reload(tab.id));
-            });
-        });
+chrome.runtime.onInstalled.addListener(async (details) => {
+    if (details.reason !== 'update') return;
+    if (details.previousVersion !== chrome.runtime.getManifest().version) {
+        await chrome.storage.local.set({ showChangelog: true });
     }
+    // Both extension reloads and updates disconnect existing dashboards.
+    const tabs = await chrome.tabs.query({url: DASHBOARD_URL});
+    tabs.forEach(tab => chrome.tabs.reload(tab.id));
 });
 
 // --- Action Button Logic ---
 
-const DASHBOARD_URL_PREFIX = 'http://localhost:54284';
-
-chrome.action.onClicked.addListener((tab) => {
-    const dashboardUrl = 'http://localhost:54284/';
-    
-    chrome.tabs.query({ url: dashboardUrl + '*' }, (tabs) => {
-        const dashboardTab = tabs.find(t => !t.url.includes('/devtools/'));
-        
+chrome.action.onClicked.addListener(() => {
+    chrome.tabs.query({ url: DASHBOARD_URL }, ([dashboardTab]) => {
         if (dashboardTab) {
             chrome.tabs.update(dashboardTab.id, { active: true });
             chrome.windows.update(dashboardTab.windowId, { focused: true });
         } else {
-            chrome.tabs.create({ url: dashboardUrl });
+            chrome.tabs.create({ url: DASHBOARD_URL });
         }
     });
 });
 
 function updateActionPopup(tabId, url) {
-    if (url && url.startsWith(DASHBOARD_URL_PREFIX) && !url.includes('/devtools/')) {
+    if (url === DASHBOARD_URL) {
         chrome.action.setPopup({ tabId: tabId, popup: 'src/popup/popup.html' });
     } else {
         chrome.action.setPopup({ tabId: tabId, popup: '' });
