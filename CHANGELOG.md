@@ -3,7 +3,7 @@
 ## [Unreleased]
 * Fix: DevTools opens again on current Overwolf versions, using the copy bundled with Overwolf
 * Fix: What's New opens from the gift button and appears once after a version update
-* Fix: An open dashboard keeps working after the extension updates
+* Fix: Open dashboards and their Settings popup keep working after an extension update or page reload
 * Fix: The dashboard leaves Overwolf's debugger endpoints and DevTools styles intact
 * Fix: Refresh is disabled for built-in apps that Overwolf does not allow to restart
 * Fix: Refresh sends one change per toggle and leaves the app enabled

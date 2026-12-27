@@ -755,7 +755,6 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     // Both extension reloads and updates disconnect existing dashboards.
     const tabs = await chrome.tabs.query({url: DASHBOARD_URL});
     for (const tab of tabs) {
-        updateActionPopup(tab.id, tab.url);
         chrome.tabs.reload(tab.id, () => void chrome.runtime.lastError);
     }
 });
@@ -773,21 +772,10 @@ chrome.action.onClicked.addListener(() => {
     });
 });
 
-function updateActionPopup(tabId, url) {
-    // A closing tab can disappear between activation and setting its popup.
-    const popup = url === DASHBOARD_URL ? 'src/popup/popup.html' : '';
-    chrome.action.setPopup({ tabId, popup }, () => void chrome.runtime.lastError);
-}
-
-chrome.tabs.onUpdated.addListener((tabId, { url }) => {
-    if (!url) return;
-    untrackTab(tabId, url);
-    updateActionPopup(tabId, url);
-});
-
-chrome.tabs.onActivated.addListener((activeInfo) => {
-    chrome.tabs.get(activeInfo.tabId, (tab) => {
-        if (chrome.runtime.lastError) return;
-        updateActionPopup(activeInfo.tabId, tab.url);
-    });
+chrome.tabs.onUpdated.addListener((tabId, { url, status }, tab) => {
+    if (url) untrackTab(tabId, url);
+    // Navigation clears per-tab action settings, even when reloading the same URL.
+    if (status === 'complete' && tab.url === DASHBOARD_URL) {
+        chrome.action.setPopup({ tabId, popup: 'src/popup/popup.html' }, () => void chrome.runtime.lastError);
+    }
 });
