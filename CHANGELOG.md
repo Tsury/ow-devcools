@@ -7,7 +7,7 @@
 * Fix: The dashboard leaves Overwolf's debugger endpoints and DevTools styles intact
 * Fix: Refresh is disabled for built-in apps that Overwolf does not allow to restart
 * Fix: Auto-Close works for DevTools opened from an app's Inspect buttons
-* Fix: Polling Rate in settings now applies to the dashboard
+* Fix: Polling Rate applies to the dashboard and invalid entries no longer block other settings
 * Fix: The "Update packages now" button works
 * Fix: Search keeps focus and the cursor position while the list updates
 * Fix: Turning off Auto-Open also turns off Auto-Focus
