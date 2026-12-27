@@ -20,11 +20,12 @@ const CdpScripts = {
     getScraperScript: () => `
         (function() {
             function getBase64FromImg(img) {
-                if (!img) return '';
+                // Packages uses a transparent pixel when an app has no icon.
+                if (!img || img.naturalWidth <= 1) return '';
                 try {
                     const canvas = document.createElement('canvas');
-                    canvas.width = img.naturalWidth || 48;
-                    canvas.height = img.naturalHeight || 48;
+                    canvas.width = img.naturalWidth;
+                    canvas.height = img.naturalHeight;
                     const ctx = canvas.getContext('2d');
                     ctx.drawImage(img, 0, 0);
                     return canvas.toDataURL();
@@ -161,13 +162,10 @@ const CdpScripts = {
                 // Handle Enable/Disable (Toggle)
                 if (actionName === "Enable" || actionName === "Disable") {
                     const toggleInput = item.querySelector('.ow-toggle input');
-                    if (toggleInput) {
-                        toggleInput.click();
-                        // Force change event if click doesn't trigger it
-                        toggleInput.dispatchEvent(new Event('change', { bubbles: true }));
-                        return "Clicked Toggle Input";
-                    }
-                    return "Toggle input not found";
+                    if (!toggleInput || toggleInput.disabled) return "Toggle unavailable";
+                    if (toggleInput.checked === (actionName === "Enable")) return "Already in requested state";
+                    toggleInput.click();
+                    return "Clicked Toggle Input";
                 }
 
                 // Handle Buttons (Launch/Relaunch)

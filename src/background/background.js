@@ -14,6 +14,7 @@ const openingTargets = new Set();
 const dismissedTargets = new Set();
 let lingeringTabs = []; // DevTools kept open after the target disappeared
 let pendingManifestRequests = new Map(); // reqId -> resolve
+let nextManifestId = 10000;
 let autoOpenRules = []; // Global rules array
 let hiddenRules = [];
 let hiddenAppRules = [];
@@ -146,8 +147,7 @@ async function openDevToolsTab(target, active) {
     openingTargets.add(id);
     try {
         const devToolsUrl = getDevToolsUrl(devtoolsFrontendUrl);
-        const [existing] = await chrome.tabs.query({ url: devToolsUrl });
-        let tab = existing;
+        let [tab] = await chrome.tabs.query({ url: devToolsUrl });
         if (!tab) {
             const [dashboard] = await chrome.tabs.query({ url: DASHBOARD_URL });
             tab = await chrome.tabs.create({ url: devToolsUrl, active, windowId: dashboard?.windowId });
@@ -219,7 +219,6 @@ function checkAutoOpenRules(targets) {
     }
     if (changed) broadcastOpenedTargets();
 
-    // 2. Identify Opens (New targets)
     targets.forEach(target => {
         if (openedTargets.has(target.id) || dismissedTargets.has(target.id)) return;
 
@@ -242,9 +241,7 @@ function checkAutoOpenRules(targets) {
         }
     });
 
-    // 3. Set Focus Lock if needed
-    // If we are going to open a tab with autoFocus, we lock the main tab focus
-    // to prevent the "Close" actions (or onRemoved events) from stealing focus back.
+    // Avoid switching back to the dashboard while replacing a focused inspector.
     const willAutoFocus = actions.open.some(a => a.rule.autoFocus);
     if (willAutoFocus) {
         focusLockUntil = Date.now() + 3000; // 3 seconds lock
@@ -503,6 +500,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.type === "OPEN_URL") {
         chrome.tabs.create({ url: request.url });
     }
+    // Explicitly enabling Auto-Open again overrides a previous manual close.
+    if ((request.type === "SET_AUTO_FOCUS" || (request.type === "TOGGLE_RULE_FLAG" && request.flag === 'autoOpen'))
+        && request.value && dismissedTargets.delete(request.targetId)) {
+        chrome.storage.local.set({ dismissedTargets: [...dismissedTargets] });
+    }
     if (request.type === "TOGGLE_RULE_FLAG") {
         const { titlePattern, urlPattern, flag, value } = request;
         let ruleIndex = autoOpenRules.findIndex(r => isRuleMatch(r, titlePattern, urlPattern));
@@ -630,10 +632,9 @@ function fetchManifestViaCDP(appId) {
             return;
         }
 
-        const reqId = 5000 + Math.floor(Math.random() * 10000);
+        const reqId = nextManifestId++;
         pendingManifestRequests.set(reqId, resolve);
 
-        // Enhanced script with logging inside the Packages window context
         const script = CdpScripts.getManifestFetchScript(appId);
 
         packagesSocket.send(JSON.stringify({
@@ -662,7 +663,7 @@ function clickPackageButton(selector) {
     const script = CdpScripts.getClickScript(selector);
     
     packagesSocket.send(JSON.stringify({
-        id: Math.floor(Math.random() * 100000),
+        id: 4001,
         method: "Runtime.evaluate",
         params: {
             expression: script,
@@ -793,7 +794,10 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     }
     // Both extension reloads and updates disconnect existing dashboards.
     const tabs = await chrome.tabs.query({url: DASHBOARD_URL});
-    tabs.forEach(tab => chrome.tabs.reload(tab.id));
+    for (const tab of tabs) {
+        updateActionPopup(tab.id, tab.url);
+        chrome.tabs.reload(tab.id, () => void chrome.runtime.lastError);
+    }
 });
 
 // --- Action Button Logic ---
@@ -810,18 +814,15 @@ chrome.action.onClicked.addListener(() => {
 });
 
 function updateActionPopup(tabId, url) {
-    if (url === DASHBOARD_URL) {
-        chrome.action.setPopup({ tabId: tabId, popup: 'src/popup/popup.html' });
-    } else {
-        chrome.action.setPopup({ tabId: tabId, popup: '' });
-    }
+    // A closing tab can disappear between activation and setting its popup.
+    const popup = url === DASHBOARD_URL ? 'src/popup/popup.html' : '';
+    chrome.action.setPopup({ tabId, popup }, () => void chrome.runtime.lastError);
 }
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (changeInfo.url) untrackTab(tabId, changeInfo.url);
-    if (tab.url) {
-        updateActionPopup(tabId, tab.url);
-    }
+chrome.tabs.onUpdated.addListener((tabId, { url }) => {
+    if (!url) return;
+    untrackTab(tabId, url);
+    updateActionPopup(tabId, url);
 });
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
