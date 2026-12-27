@@ -122,9 +122,16 @@ async function findAndConnectToPackages() {
     }
 }
 
+// Overwolf reports a frontend URL on chrome-devtools-frontend.appspot.com, but browsers block that
+// page's WebSocket to localhost (page CSP and Local Network Access). Open Overwolf's bundled copy instead.
+function getDevToolsUrl(devtoolsFrontendUrl) {
+    const { pathname, search } = new URL(devtoolsFrontendUrl, 'http://localhost:54284');
+    return 'http://localhost:54284/devtools/' + pathname.split('/').pop() + search;
+}
+
 function createDevToolsTab(url, active, callback) {
     // Find the main dashboard tab to get its window ID
-    chrome.tabs.query({url: "http://localhost:54284/*"}, (tabs) => {
+    chrome.tabs.query({url: "http://localhost:54284/"}, (tabs) => {
         let createProperties = { url: url, active: active };
         
         if (tabs.length > 0) {
@@ -296,10 +303,7 @@ function checkAutoOpenRules(targets) {
 
             tabsToClose.forEach(tid => chrome.tabs.remove(tid, () => { if(chrome.runtime.lastError){} }));
 
-            let fullUrl = target.devtoolsFrontendUrl;
-            if (fullUrl && !fullUrl.startsWith('http')) {
-                fullUrl = 'http://localhost:54284' + (fullUrl.startsWith('/') ? '' : '/') + fullUrl;
-            }
+            const fullUrl = getDevToolsUrl(target.devtoolsFrontendUrl);
 
             // Check if a tab with this URL already exists (to prevent duplicates on reload)
             chrome.tabs.query({ url: fullUrl }, (existingTabs) => {
@@ -464,11 +468,7 @@ function broadcastOpenedTargets() {
 }
 
 function openDevToolsTab(targetId, title, url, devtoolsFrontendUrl) {
-    // Ensure the URL is absolute
-    let fullUrl = devtoolsFrontendUrl;
-    if (fullUrl && !fullUrl.startsWith('http')) {
-        fullUrl = 'http://localhost:54284' + (fullUrl.startsWith('/') ? '' : '/') + fullUrl;
-    }
+    const fullUrl = getDevToolsUrl(devtoolsFrontendUrl);
 
     // Check if a tab with this URL already exists
     chrome.tabs.query({ url: fullUrl }, (tabs) => {
@@ -816,7 +816,7 @@ function focusMainTab() {
     // do not steal focus back to the main tab.
     if (Date.now() < focusLockUntil) return;
 
-    chrome.tabs.query({url: "http://localhost:54284/*"}, (tabs) => {
+    chrome.tabs.query({url: "http://localhost:54284/"}, (tabs) => {
         if (tabs.length > 0) {
             const tab = tabs[0];
             chrome.tabs.update(tab.id, { active: true });

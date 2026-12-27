@@ -33,7 +33,7 @@ let fetchingManifests = new Set(); // appId
 let pollInterval = null;
 
 // Check if we are on the Dashboard or a DevTools window
-const isDevTools = window.location.pathname.includes('/devtools/') || window.location.pathname.includes('/inspector.html');
+const isDevTools = window.location.pathname.startsWith('/devtools/');
 
 if (isDevTools) {
     // --- DevTools Enhancer Logic ---
