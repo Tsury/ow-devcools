@@ -33,7 +33,7 @@ let fetchingManifests = new Set(); // appId
 let pollInterval = null;
 
 // Check if we are on the Dashboard or a DevTools window
-const isDevTools = window.location.pathname.includes('/devtools/') || window.location.pathname.includes('/inspector.html');
+const isDevTools = window.location.pathname.startsWith('/devtools/');
 
 if (isDevTools) {
     // --- DevTools Enhancer Logic ---
@@ -214,7 +214,6 @@ function initDashboard() {
     document.head.appendChild(link);
 
     // 1. Hide the default content
-    const defaultContent = document.body.innerHTML;
     // Preserve the original structure requirements immediately to prevent errors
     document.body.innerHTML = `
         <div id="items" style="display:none;"></div>
@@ -270,25 +269,12 @@ function startDashboardLogic() {
     poll();
     
     // Polling Loop
-    pollInterval = setInterval(poll, 2000); // Default 2s, updated by settings
+    chrome.storage.local.get('settings', (result) => startPolling(result.settings?.pollingRate));
+}
 
-    // Listen for settings changes to update polling rate
-    chrome.runtime.onMessage.addListener((message) => {
-        if (message.type === "SETTINGS_UPDATED") {
-            if (message.settings.pollingRate) {
-                clearInterval(pollInterval);
-                pollInterval = setInterval(poll, message.settings.pollingRate);
-            }
-            // Update other settings
-            if (message.settings.showWindowsOfHiddenApps !== undefined) {
-                showWindowsOfHiddenApps = message.settings.showWindowsOfHiddenApps;
-            }
-            if (message.settings.showUnmatchedWindows !== undefined) {
-                showUnmatchedWindows = message.settings.showUnmatchedWindows;
-            }
-            renderDashboard();
-        }
-    });
+function startPolling(rate) {
+    clearInterval(pollInterval);
+    pollInterval = setInterval(poll, getPollingRate(rate));
 }
 
 function poll() {
@@ -367,7 +353,7 @@ async function fetchManifest(appId, version) {
     
     // Strategy: Fetch via Background Script (Protocol Handler via CDP)
     chrome.runtime.sendMessage({ type: "FETCH_MANIFEST", appId }, (response) => {
-        if (response && response.success) {
+        if (!chrome.runtime.lastError && response?.success) {
             manifestCache.set(appId, { data: response.data });
         } else {
             // Store error with timestamp to allow retries
@@ -439,7 +425,7 @@ function renderDashboard() {
                 <div class="search-container">
                     <div class="search-input-wrapper">
                         <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-                        <input type="text" id="search-input" placeholder="Search apps & windows..." value="${searchTerm}">
+                        <input type="text" id="search-input" placeholder="Search apps & windows..." value="${escapeHtml(searchTerm)}">
                         ${searchTerm ? '<button id="search-clear-btn" class="search-clear-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>' : ''}
                     </div>
                 </div>
@@ -494,7 +480,18 @@ function renderDashboard() {
     }
 
     lastRenderedHTML = html;
+
+    // Replacing the markup drops the search box's focus and caret
+    const oldSearchInput = document.getElementById('search-input');
+    const caret = oldSearchInput && oldSearchInput === document.activeElement
+        ? [oldSearchInput.selectionStart, oldSearchInput.selectionEnd]
+        : null;
     root.innerHTML = html;
+    if (caret) {
+        const searchInput = document.getElementById('search-input');
+        searchInput.focus();
+        searchInput.setSelectionRange(...caret);
+    }
     
     attachListeners();
     updateStatus();
@@ -545,7 +542,7 @@ function processTargetMetadata() {
                 name: name,
                 def: windows[name],
                 matched: false
-            })).filter(w => w.def);
+            }));
         } else {
             // Fallback to all manifest windows if no live data
             windowsToMatch = Object.entries(windows).map(([name, def]) => ({
@@ -583,7 +580,7 @@ function processTargetMetadata() {
         for (const win of windowsToMatch) {
             if (win.matched) continue;
             
-            const file = win.def.file; 
+            const file = win.def?.file;
             if (!file) continue;
 
             const matchIndex = availableTargets.findIndex(t => {
@@ -636,10 +633,7 @@ function getTargetsCountHtml() {
     const total = currentTargets.length;
     const hidden = currentTargets.filter(t => {
         // Check specific window hidden rules
-        const isHiddenByRule = hiddenRules.some(rule => 
-            (rule.titlePattern ? t.title.includes(rule.titlePattern) : true) && 
-            (rule.urlPattern ? t.url.includes(rule.urlPattern) : true)
-        );
+        const isHiddenByRule = hiddenRules.some(rule => isRuleMatch(rule, t.title, t.url));
         if (isHiddenByRule) return true;
 
         const meta = targetMetadata.get(t.id);
@@ -738,7 +732,7 @@ function renderAppsList(apps) {
 
     if (visibleApps.length === 0 && apps.length > 0) {
         if (searchTerm) {
-            return `<div class="empty-state">No apps match "${searchTerm}"</div>`;
+            return `<div class="empty-state">No apps match "${escapeHtml(searchTerm)}"</div>`;
         }
         return '<div class="empty-state">All apps are hidden. Check extension settings to restore them.</div>';
     }
@@ -753,30 +747,31 @@ function renderAppsList(apps) {
         const mainBtn = launchBtn || relaunchBtn;
         const isEnabled = toggleBtn ? toggleBtn.text === 'Disable' : false; // If text is Disable, it means it's currently Enabled
         const isConfirmingUninstall = uninstallConfirmations[app.id];
+        const appId = escapeHtml(app.id);
 
         return `
         <div class="app-card">
             <div class="app-icon-container">
-                <img src="${app.icon}" alt="${app.name}" class="app-icon" onerror="this.src='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIGZpbGw9IiMzMzMiLz48dGV4dCB4PSIzMiIgeT0iMzIiIGZvbnQtZmFtaWx5PSJzYW5zLXNlcmlmIiBmb250LXNpemU9IjEyIiBmaWxsPSIjODg4IiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBkeT0iLjNlbSI+T1c8L3RleHQ+PC9zdmc+'">
+                <img src="${app.icon || chrome.runtime.getURL('assets/icons/icon128.png')}" alt="${escapeHtml(app.name)}" class="app-icon">
             </div>
             <div class="app-details">
                 <div class="app-header">
-                    <h3>${app.name}</h3>
+                    <h3>${escapeHtml(app.name)}</h3>
                     ${app.path ? '<span class="badge badge-unpacked">UNPACKED</span>' : ''}
                     ${app.isBuiltIn ? '<span class="badge badge-builtin">BUILT-IN</span>' : ''}
                 </div>
                 <div class="app-meta">
-                    <span class="meta-item author"><i class="icon-user"></i> ${app.author}</span>
+                    <span class="meta-item author"><i class="icon-user"></i> ${escapeHtml(app.author)}</span>
                     <span class="meta-separator">•</span>
-                    <span class="meta-item version">v${app.version}</span>
+                    <span class="meta-item version">v${escapeHtml(app.version)}</span>
                 </div>
                 <div class="app-row id-row">
-                    <span class="mono-text" title="${app.id}">${app.id}</span>
-                    <button class="copy-btn" data-copy="${app.id}" title="Copy UID">
+                    <span class="mono-text" title="${appId}">${appId}</span>
+                    <button class="copy-btn" data-copy="${appId}" title="Copy UID">
                         <svg width="14" height="14" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><title>Copy UID</title><path fill-rule="evenodd" clip-rule="evenodd" d="M6 14V2H18V14H6ZM8 4H16V12H8V4Z" fill="currentcolor"></path><path d="M4 6V16H14V18H2V6H4Z" fill="currentcolor"></path></svg>
                     </button>
                 </div>
-                ${app.path ? `<div class="app-row path-row"><button class="path-btn" data-path="${app.path}" title="Open in Explorer">${app.path}</button></div>` : ''}
+                ${app.path ? `<div class="app-row path-row"><button class="path-btn" data-path="${escapeHtml(app.path)}" title="Open in Explorer">${escapeHtml(app.path)}</button></div>` : ''}
                 
                 <div class="app-windows-list" style="${(!app.appWindows || app.appWindows.length === 0) ? 'visibility: hidden;' : ''}">
                     <span class="windows-label">Inspect:</span>
@@ -799,17 +794,12 @@ function renderAppsList(apps) {
                             const color = getColorForString(w);
                             return `<button class="window-link-btn matched" 
                                 style="color: ${color}; border-color: ${color}; background: ${color}1a"
-                                data-appid="${app.id}" 
-                                data-window="${w}"
-                                data-targetid="${match.id}"
-                                data-devtools="${match.devtoolsFrontendUrl}"
-                                title="Open DevTools for ${w}">${w}</button>`;
+                                data-targetid="${escapeHtml(match.id)}"
+                                title="Open DevTools for ${escapeHtml(w)}">${escapeHtml(w)}</button>`;
                         } else {
                             return `<button class="window-link-btn disabled" 
                                 disabled
-                                data-appid="${app.id}" 
-                                data-window="${w}"
-                                title="DevTools unavailable">${w}</button>`;
+                                title="DevTools unavailable">${escapeHtml(w)}</button>`;
                         }
                     }).join(', ')}
                 </div>
@@ -817,7 +807,7 @@ function renderAppsList(apps) {
             <div class="app-actions">
                 ${mainBtn ? `
                 <button class="btn action-btn ${mainBtn.text === 'Launch' ? 'btn-launch' : 'btn-relaunch'}" 
-                    data-appid="${app.id}" 
+                    data-appid="${appId}"
                     data-action="${mainBtn.text}" 
                     ${mainBtn.enabled ? '' : 'disabled'}
                     title="${mainBtn.text} App">
@@ -826,7 +816,7 @@ function renderAppsList(apps) {
 
                 ${toggleBtn ? `
                 <button class="btn action-btn ${isEnabled ? 'btn-disable-state' : 'btn-enable-state'}" 
-                    data-appid="${app.id}" 
+                    data-appid="${appId}"
                     data-action="${isEnabled ? 'Disable' : 'Enable'}"
                     ${toggleBtn.enabled ? '' : 'disabled'}
                     title="${isEnabled ? 'Disable App' : 'Enable App'}">
@@ -836,7 +826,7 @@ function renderAppsList(apps) {
                 <div class="target-controls-row">
                     ${uninstallBtn ? `
                     <button class="btn-icon-small uninstall-btn ${isConfirmingUninstall ? 'confirm-state' : ''}" 
-                        data-appid="${app.id}" 
+                        data-appid="${appId}"
                         title="${isConfirmingUninstall ? 'Click again to confirm Uninstall' : 'Uninstall App'}">
                         ${isConfirmingUninstall ? 
                             `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><title>${isConfirmingUninstall ? 'Click again to confirm Uninstall' : 'Uninstall App'}</title><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>` : 
@@ -845,14 +835,15 @@ function renderAppsList(apps) {
                     </button>` : ''}
 
                     <button class="btn-icon-small refresh-btn" 
-                        data-appid="${app.id}"
+                        data-appid="${appId}"
+                        ${toggleBtn?.enabled ? '' : 'disabled'}
                         title="Refresh App (Disable & Re-enable)">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><title>Refresh App (Disable & Re-enable)</title><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
                     </button>
 
                     <button class="btn-icon-small hide-app-btn" 
-                        data-id="${app.id}" 
-                        data-name="${app.name}"
+                        data-id="${appId}"
+                        data-name="${escapeHtml(app.name)}"
                         title="Hide this app (Manage in Extension Settings)">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><title>Hide this app (Manage in Extension Settings)</title><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
                     </button>
@@ -860,45 +851,6 @@ function renderAppsList(apps) {
             </div>
         </div>
     `}).join('');
-}
-
-function decodeHtml(html) {
-    const txt = document.createElement("textarea");
-    txt.innerHTML = html;
-    return txt.value;
-}
-
-function getRuleUrl(url) {
-    try {
-        const urlObj = new URL(url);
-        urlObj.search = '';
-        urlObj.hash = '';
-        return urlObj.href;
-    } catch (e) {
-        return url.split('?')[0].split('#')[0];
-    }
-}
-
-function isRuleMatch(rule, title, url) {
-    let titleMatch = true;
-    if (rule.titlePattern) {
-        if (title === rule.titlePattern) {
-            titleMatch = true;
-        } else {
-            const isTitleUrl = title.includes('://');
-            const isRuleTitleUrl = rule.titlePattern.includes('://');
-            if (isTitleUrl && isRuleTitleUrl) {
-                titleMatch = getRuleUrl(title) === getRuleUrl(rule.titlePattern);
-            } else {
-                titleMatch = false;
-            }
-        }
-    }
-    
-    const targetUrl = getRuleUrl(url);
-    const urlMatch = rule.urlPattern ? (targetUrl === rule.urlPattern) : true;
-    
-    return titleMatch && urlMatch;
 }
 
 function renderTargetsList(targets) {
@@ -976,7 +928,7 @@ function renderTargetsList(targets) {
 
     if (visibleTargets.length === 0) {
         if (searchTerm) {
-            return `<div class="empty-state">No windows match "${searchTerm}"</div>`;
+            return `<div class="empty-state">No windows match "${escapeHtml(searchTerm)}"</div>`;
         }
 
         if (identifyingTargets.size > 0) {
@@ -989,10 +941,9 @@ function renderTargetsList(targets) {
     }
 
     return visibleTargets.map(t => {
-        // Normalize title for matching (decode HTML entities like &amp;)
-        const normalizedTitle = decodeHtml(t.title);
         const ruleUrl = getRuleUrl(t.url);
-        // Use raw title for rule lookup to match how rules are created and stored
+        // CEF may use the URL as a temporary title until the page loads.
+        const ruleTitle = t.title.includes('://') && getRuleUrl(t.title) === ruleUrl ? '' : encodeURIComponent(t.title);
         const rule = autoOpenRules.find(r => isRuleMatch(r, t.title, t.url)) || { autoOpen: false, autoClose: false, autoFocus: false };
         const isOpened = openedTargetIds.includes(t.id);
         
@@ -1000,7 +951,8 @@ function renderTargetsList(targets) {
         const meta = targetMetadata.get(t.id);
         
         let headerContent;
-        let urlDisplayHtml = t.url;
+        const urlText = escapeHtml(t.url);
+        let urlDisplayHtml = urlText;
         let cardIconHtml = '';
 
         if (meta) {
@@ -1021,7 +973,7 @@ function renderTargetsList(targets) {
                 const params = Array.from(urlObj.searchParams.entries());
                 if (params.length > 0) {
                     paramsHtml = params.map(([key, value]) => 
-                        `<span class="param-badge"><span class="param-key">${key}</span>=<span class="param-val">${value}</span></span>`
+                        `<span class="param-badge"><span class="param-key">${escapeHtml(key)}</span>=<span class="param-val">${escapeHtml(value)}</span></span>`
                     ).join('');
                 }
                 parsedSuccessfully = true;
@@ -1033,8 +985,8 @@ function renderTargetsList(targets) {
                 headerContent = `
                     <div style="display: flex; align-items: center; min-width: 0; overflow: hidden;">
                         <div style="display: flex; align-items: baseline; overflow: hidden;">
-                            <span style="color: ${color}; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${meta.niceName}">${meta.niceName}</span>
-                            <span style="color: #888; font-size: 11px; margin-left: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">(${filename})</span>
+                            <span style="color: ${color}; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escapeHtml(meta.niceName)}">${escapeHtml(meta.niceName)}</span>
+                            <span style="color: #888; font-size: 11px; margin-left: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">(${escapeHtml(filename)})</span>
                         </div>
                     </div>
                 `;
@@ -1042,14 +994,14 @@ function renderTargetsList(targets) {
             } else {
                 headerContent = `
                     <div style="display: flex; align-items: center; min-width: 0; overflow: hidden;">
-                        <span style="color: ${color}; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${meta.niceName}">${meta.niceName}</span>
+                        <span style="color: ${color}; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escapeHtml(meta.niceName)}">${escapeHtml(meta.niceName)}</span>
                     </div>
                 `;
-                urlDisplayHtml = t.url;
             }
 
         } else {
-            headerContent = `<span title="${t.title}">${t.title}</span>`;
+            const title = escapeDebuggerTitle(t.title);
+            headerContent = `<span title="${title}">${title}</span>`;
         }
 
         return `
@@ -1057,20 +1009,20 @@ function renderTargetsList(targets) {
             ${cardIconHtml}
             <div class="target-info">
                 <h3 style="display: flex; align-items: center; justify-content: space-between;">${headerContent}</h3>
-                <p class="target-url" title="${t.url}">${urlDisplayHtml}</p>
+                <p class="target-url" title="${urlText}">${urlDisplayHtml}</p>
             </div>
             <div class="target-actions">
                 <div style="display: flex; gap: 4px;">
                     <button class="btn inspect-btn ${isOpened ? 'btn-success' : ''}" 
-                        data-id="${t.id}" 
+                        data-id="${escapeHtml(t.id)}"
                         data-title="${encodeURIComponent(t.title)}" 
                         data-url="${encodeURIComponent(t.url)}" 
-                        data-devtools="${t.devtoolsFrontendUrl}">
+                        data-devtools="${escapeHtml(t.devtoolsFrontendUrl)}">
                         ${isOpened ? 'Focus' : 'Inspect'}
                     </button>
                     ${isOpened ? `
                     <button class="btn-icon-small close-devtools-btn" 
-                        data-id="${t.id}"
+                        data-id="${escapeHtml(t.id)}"
                         title="Close DevTools">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                     </button>` : ''}
@@ -1078,7 +1030,7 @@ function renderTargetsList(targets) {
                 
                 <div class="target-controls-row">
                     <button class="btn-icon-small toggle-btn ${rule.autoOpen ? 'active' : ''} ${rule.autoFocus ? 'auto-focus' : ''}" 
-                            data-title="${encodeURIComponent(t.title)}" 
+                            data-title="${ruleTitle}"
                             data-url="${encodeURIComponent(ruleUrl)}"
                             data-flag="autoOpen"
                             data-value="${!rule.autoOpen}"
@@ -1088,7 +1040,7 @@ function renderTargetsList(targets) {
                     </button>
 
                     <button class="btn-icon-small toggle-btn ${rule.autoClose ? 'active' : ''}" 
-                            data-title="${encodeURIComponent(t.title)}" 
+                            data-title="${ruleTitle}"
                             data-url="${encodeURIComponent(ruleUrl)}"
                             data-flag="autoClose"
                             data-value="${!rule.autoClose}"
@@ -1097,9 +1049,9 @@ function renderTargetsList(targets) {
                     </button>
 
                     <button class="btn-icon-small hide-btn" 
-                        data-title="${encodeURIComponent(t.title)}" 
+                        data-title="${ruleTitle}"
                         data-url="${encodeURIComponent(ruleUrl)}"
-                        data-nicename="${meta ? meta.niceName : ''}"
+                        data-nicename="${meta ? escapeHtml(meta.niceName) : ''}"
                         title="Hide this window (Manage in Extension Settings)">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><title>Hide this window (Manage in Extension Settings)</title><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
                     </button>
@@ -1136,12 +1088,6 @@ function attachListeners() {
         searchInput.addEventListener('input', (e) => {
             searchTerm = e.target.value;
             renderDashboard();
-            // Restore focus
-            const input = document.getElementById('search-input');
-            if (input) {
-                input.focus();
-                input.setSelectionRange(input.value.length, input.value.length);
-            }
         });
     }
 
@@ -1179,15 +1125,6 @@ function attachListeners() {
                 dropdownMenu.classList.add('show');
             } else {
                 dropdownMenu.classList.remove('show');
-            }
-        });
-
-        document.addEventListener('click', (e) => {
-            if (!dropdownBtn.contains(e.target) && !dropdownMenu.contains(e.target)) {
-                if (isDropdownOpen) {
-                    isDropdownOpen = false;
-                    dropdownMenu.classList.remove('show');
-                }
             }
         });
     }
@@ -1291,26 +1228,17 @@ function attachListeners() {
     const windowLinkBtns = document.querySelectorAll('.window-link-btn');
     windowLinkBtns.forEach((btn, index) => {
         btn.addEventListener('click', (e) => {
-            const btnEl = e.target.closest('.window-link-btn');
-            const devtoolsUrl = btnEl.dataset.devtools;
+            const target = currentTargets.find(t => t.id === e.currentTarget.dataset.targetid);
+            if (!target) return;
             
-            if (devtoolsUrl) {
-                // Open directly
-                const targetId = btnEl.dataset.targetid;
-                const winName = btnEl.dataset.window;
-                chrome.runtime.sendMessage({ 
-                    type: "OPEN_DEVTOOLS", 
-                    targetId, 
-                    title: winName, 
-                    url: "about:blank", 
-                    devtoolsFrontendUrl: devtoolsUrl 
-                });
-            } else {
-                // Fallback to old method (click button in Packages)
-                const appId = btnEl.dataset.appid;
-                const winName = btnEl.dataset.window;
-                chrome.runtime.sendMessage({ type: "CONTROL_APP", appId, action: "InspectWindow", extra: winName });
-            }
+            // The real title and URL let Auto-Close rules match this tab later
+            chrome.runtime.sendMessage({
+                type: "OPEN_DEVTOOLS",
+                targetId: target.id,
+                title: target.title,
+                url: target.url,
+                devtoolsFrontendUrl: target.devtoolsFrontendUrl
+            });
         });
     });
 
@@ -1401,6 +1329,7 @@ function attachListeners() {
             const title = decodeURIComponent(btnEl.dataset.title);
             const url = decodeURIComponent(btnEl.dataset.url);
             const flag = btnEl.dataset.flag;
+            const targetId = btnEl.closest('.target-card').querySelector('.inspect-btn').dataset.id;
             
             if (flag === 'autoOpen' && e.ctrlKey) {
                 // Handle CTRL + Click for Auto-Open & Focus
@@ -1409,6 +1338,7 @@ function attachListeners() {
 
                 chrome.runtime.sendMessage({ 
                     type: "SET_AUTO_FOCUS", 
+                    targetId,
                     titlePattern: title, 
                     urlPattern: url,
                     value: newValue
@@ -1434,6 +1364,7 @@ function attachListeners() {
                 
                 chrome.runtime.sendMessage({ 
                     type: "TOGGLE_RULE_FLAG", 
+                    targetId,
                     titlePattern: title, 
                     urlPattern: url,
                     flag,
@@ -1458,9 +1389,17 @@ function attachListeners() {
         });
     });
 
-    // Global Key Listeners for CTRL visual feedback
-    if (!window.ctrlListenersAttached) {
-        window.ctrlListenersAttached = true;
+    // Document-level listeners outlive re-renders, so attach them once
+    if (!window.documentListenersAttached) {
+        window.documentListenersAttached = true;
+        // Close the settings dropdown on an outside click
+        document.addEventListener('click', (e) => {
+            if (isDropdownOpen && !e.target.closest('.packages-dropdown')) {
+                isDropdownOpen = false;
+                document.getElementById('dropdown-menu').classList.remove('show');
+            }
+        });
+        // CTRL visual feedback
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Control') {
                 document.body.classList.add('ctrl-pressed');
@@ -1544,6 +1483,10 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
             if (newSettings.showUnmatchedWindows !== undefined) {
                 showUnmatchedWindows = newSettings.showUnmatchedWindows;
             }
+            // Only the dashboard polls; DevTools pages share this script
+            if (pollInterval && newSettings.pollingRate !== changes.settings.oldValue?.pollingRate) {
+                startPolling(newSettings.pollingRate);
+            }
             renderDashboard();
         }
     }
@@ -1554,21 +1497,18 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
 function checkChangelog() {
     chrome.storage.local.get('showChangelog', (result) => {
         if (result.showChangelog) {
-            showChangelogModal();
-            chrome.storage.local.set({ showChangelog: false });
+            showChangelogModal(true);
         }
     });
 }
 
-function showChangelogModal() {
-    const changelogUrl = chrome.runtime.getURL('CHANGELOG.md');
-    fetch(changelogUrl)
-        .then(response => response.text())
-        .then(text => {
-            const releases = parseChangelog(text);
-            renderChangelogModal(releases);
-        })
-        .catch(err => console.error('Failed to load changelog:', err));
+function showChangelogModal(automatic = false) {
+    // The page cannot fetch CHANGELOG.md itself: it is not a web accessible resource
+    chrome.runtime.sendMessage({ type: "GET_CHANGELOG", automatic }, (text) => {
+        if (!text || document.querySelector('.changelog-modal.show')) return;
+        renderChangelogModal(parseChangelog(text));
+        chrome.storage.local.set({ showChangelog: false });
+    });
 }
 
 function parseChangelog(markdown) {
@@ -1600,7 +1540,7 @@ function parseChangelog(markdown) {
             if (itemMatch) {
                 const type = itemMatch[1] || 'Other';
                 let text = itemMatch[2];
-                text = text.replace(/\s\([a-f0-9]{7}\)$/, '');
+                text = text.replace(/\s\([a-f0-9]{7}\)$/, '').replace(/\s\[(publish|no-changelog)\]/g, '');
                 currentRelease.changes.push({ type, text });
             }
         }
@@ -1650,7 +1590,7 @@ function renderChangelogModal(releases) {
             changesHtml += `
                 <div class="change-item">
                     <span class="change-type ${finalTypeClass}">${change.type}</span>
-                    <span class="change-text">${text}</span>
+                    <span class="change-text">${escapeHtml(change.text)}</span>
                 </div>
             `;
         });
@@ -1662,10 +1602,10 @@ function renderChangelogModal(releases) {
             <div class="release-header">
                 <div class="release-header-left">
                     <div class="release-version">
-                        v${release.version}
+                        v${escapeHtml(release.version)}
                         ${latestBadge}
                     </div>
-                    <div class="release-date">${release.date}</div>
+                    <div class="release-date">${escapeHtml(release.date)}</div>
                 </div>
                 <div class="release-expand-icon">
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
@@ -1713,4 +1653,3 @@ function renderChangelogModal(releases) {
         if (e.target === modalOverlay) closeModal();
     };
 }
-

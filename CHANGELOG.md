@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased]
+* Fix: DevTools opens again on current Overwolf versions, using the copy bundled with Overwolf
+* Fix: What's New opens from the gift button and appears once after a version update
+* Fix: Open dashboards and their Settings popup keep working after an extension update or page reload
+* Fix: The dashboard leaves Overwolf's debugger endpoints and DevTools styles intact
+* Fix: Refresh is disabled for built-in apps that Overwolf does not allow to restart
+* Fix: Refresh sends one change per toggle and leaves the app enabled
+* Fix: Auto-Close tracks manually opened DevTools, including after an extension reload
+* Fix: Auto-Open respects manually closed tabs, and DevTools controls leave tabs alone after you navigate away
+* Fix: Polling Rate applies to the dashboard and invalid entries no longer block other settings
+* Fix: The "Update packages now" button works
+* Fix: Search keeps focus and the cursor position while the list updates
+* Fix: Turning off Auto-Open also turns off Auto-Focus
+* Fix: Relaunching an app closes its old DevTools tab when the window address has parameters
+* Fix: Windows added to an app's manifest are matched without reloading the dashboard
+* Fix: The hidden windows count matches the windows actually hidden
+* Fix: App names and window addresses with special characters display as plain text
+* Fix: Packages with a missing icon use the extension icon
+* Fix: Settings fits the popup width when the scrollbar appears
+
 ## [1.0.30] - 2026-01-13
 * Fix: Remove CHANGELOG.md from wbr to fix upload 400 error [publish] [no-changelog] (0d0081e)
 

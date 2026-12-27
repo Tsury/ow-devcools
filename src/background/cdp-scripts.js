@@ -8,23 +8,24 @@ const CdpScripts = {
 
     getClickScript: (selector) => `
         (function() {
-            const btn = document.querySelector('${selector}');
+            const btn = document.querySelector(${JSON.stringify(selector)});
             if (btn) {
                 btn.click();
                 return { success: true };
             }
-            return { error: "Button not found: ${selector}" };
+            return { error: "Button not found: " + ${JSON.stringify(selector)} };
         })()
     `,
 
     getScraperScript: () => `
         (function() {
             function getBase64FromImg(img) {
-                if (!img) return '';
+                // Packages uses a transparent pixel when an app has no icon.
+                if (!img || img.naturalWidth <= 1) return '';
                 try {
                     const canvas = document.createElement('canvas');
-                    canvas.width = img.naturalWidth || 48;
-                    canvas.height = img.naturalHeight || 48;
+                    canvas.width = img.naturalWidth;
+                    canvas.height = img.naturalHeight;
                     const ctx = canvas.getContext('2d');
                     ctx.drawImage(img, 0, 0);
                     return canvas.toDataURL();
@@ -131,7 +132,7 @@ const CdpScripts = {
     getManifestFetchScript: (appId) => `
         (async function() {
             try {
-                const r = await fetch('overwolf-extension://${appId}/manifest.json');
+                const r = await fetch(${JSON.stringify(`overwolf-extension://${appId}/manifest.json`)});
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 const json = await r.json();
                 return json;
@@ -141,12 +142,14 @@ const CdpScripts = {
         })()
     `,
 
-    getControlScript: (appId, actionName, extraData) => `
+    getControlScript: (appId, actionName) => `
         (function() {
+            const appId = ${JSON.stringify(appId)};
+            const actionName = ${JSON.stringify(actionName)};
             try {
                 // Find the app item by ID
                 const uidLinks = Array.from(document.querySelectorAll('.item-uid a'));
-                const idLink = uidLinks.find(a => a.innerText === '${appId}');
+                const idLink = uidLinks.find(a => a.innerText === appId);
                 if (!idLink) {
                     return "App ID not found";
                 }
@@ -157,43 +160,25 @@ const CdpScripts = {
                 }
 
                 // Handle Enable/Disable (Toggle)
-                if ("${actionName}" === "Enable" || "${actionName}" === "Disable") {
+                if (actionName === "Enable" || actionName === "Disable") {
                     const toggleInput = item.querySelector('.ow-toggle input');
-                    if (toggleInput) {
-                        toggleInput.click();
-                        // Force change event if click doesn't trigger it
-                        toggleInput.dispatchEvent(new Event('change', { bubbles: true }));
-                        return "Clicked Toggle Input";
-                    }
-                    return "Toggle input not found";
-                }
-
-                // Handle Inspect Window
-                if ("${actionName}" === "InspectWindow") {
-                    const winName = "${extraData}";
-                    const windowsContainer = item.querySelector('.item-windows');
-                    if (windowsContainer) {
-                        const winBtns = Array.from(windowsContainer.querySelectorAll('button:not(.external-window)'));
-                        const targetBtn = winBtns.find(b => b.innerText.trim() === winName);
-                        if (targetBtn) {
-                            targetBtn.click();
-                            return "Clicked Inspect for " + winName;
-                        }
-                    }
-                    return "Window button not found: " + winName;
+                    if (!toggleInput || toggleInput.disabled) return "Toggle unavailable";
+                    if (toggleInput.checked === (actionName === "Enable")) return "Already in requested state";
+                    toggleInput.click();
+                    return "Clicked Toggle Input";
                 }
 
                 // Handle Buttons (Launch/Relaunch)
                 const actionBtns = Array.from(item.querySelectorAll('.footer-actions button.btn-secondary-small'));
-                const targetBtn = actionBtns.find(btn => btn.innerText.trim() === "${actionName}");
+                const targetBtn = actionBtns.find(btn => btn.innerText.trim() === actionName);
                 
                 if (targetBtn) {
                     targetBtn.click();
-                    return "Clicked ${actionName}";
+                    return "Clicked " + actionName;
                 }
 
                 // Handle Uninstall
-                if ("${actionName}" === "Uninstall") {
+                if (actionName === "Uninstall") {
                     const deleteBtn = item.querySelector('button.delete');
                     if (deleteBtn) {
                         deleteBtn.click();
@@ -202,17 +187,17 @@ const CdpScripts = {
                     return "Uninstall button not found";
                 }
                 
-                return "${actionName} button not found";
+                return actionName + " button not found";
             } catch (e) {
                 return e.toString();
             }
         })()
     `,
 
-    getOpenFolderScript: (escapedPath) => `
+    getOpenFolderScript: (path) => `
         (function() {
             const a = document.createElement('a');
-            a.href = 'folder://${escapedPath}';
+            a.href = ${JSON.stringify('folder://' + path)};
             a.click();
         })()
     `,

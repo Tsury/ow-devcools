@@ -1,35 +1,45 @@
 // Background Service Worker
 // Handles CDP connections and Tab management
 
-importScripts('cdp-scripts.js');
+importScripts('../shared.js', 'cdp-scripts.js');
 
+const DASHBOARD_URL = 'http://localhost:54284/';
+let changelogClaimed = false;
 let packagesSocket = null;
 let packagesTargetId = null;
 let appState = [];
 let packagesSettings = {};
-let openedTargets = new Map(); // targetId -> { tabId, title, url }
-let lingeringTabs = []; // { tabId, title, url } - tabs that were opened but target died (and not auto-closed)
-let autoOpenedHistory = new Set(); // targetId
+const openedTargets = new Map(); // targetId -> { tabId, title, url, devToolsUrl }
+let savedInspectors;
+const openingTargets = new Set();
+const dismissedTargets = new Set();
+let lingeringTabs = []; // DevTools kept open after the target disappeared
 let pendingManifestRequests = new Map(); // reqId -> resolve
+let nextManifestId = 10000;
 let autoOpenRules = []; // Global rules array
 let hiddenRules = [];
 let hiddenAppRules = [];
 let targetIdentityCache = new Map(); // targetId -> windowName
 let identifyingTargets = new Set(); // targetId
 
-// Track tab closures to update state
-chrome.tabs.onRemoved.addListener((tabId) => {
-    for (const [targetId, info] of openedTargets.entries()) {
-        if (info.tabId === tabId) {
-            openedTargets.delete(targetId);
-            broadcastOpenedTargets();
-            focusMainTab();
-            break;
+// A tab ID can outlive the inspector that occupied it. Release it on navigation too.
+function untrackTab(tabId, newUrl) {
+    const abandoned = info => info.tabId === tabId && info.devToolsUrl !== newUrl;
+    lingeringTabs = lingeringTabs.filter(info => !abandoned(info));
+    for (const [targetId, info] of openedTargets) {
+        if (!abandoned(info)) continue;
+        openedTargets.delete(targetId);
+        if (autoOpenRules.some(rule => rule.autoOpen && isRuleMatch(rule, info.title, info.url))) {
+            dismissedTargets.add(targetId);
+            chrome.storage.local.set({ dismissedTargets: [...dismissedTargets] });
         }
+        broadcastOpenedTargets();
+        if (!newUrl) focusMainTab();
+        break;
     }
-    // Cleanup lingering tabs
-    lingeringTabs = lingeringTabs.filter(t => t.tabId !== tabId);
-});
+}
+
+chrome.tabs.onRemoved.addListener(tabId => untrackTab(tabId));
 
 // Listen for storage changes (e.g. from Popup/Content)
 chrome.storage.onChanged.addListener((changes, namespace) => {
@@ -43,34 +53,29 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
         if (changes.hiddenAppRules) {
             hiddenAppRules = changes.hiddenAppRules.newValue || [];
         }
-        if (changes.settings) {
-            const newSettings = changes.settings.newValue || {};
-            if (newSettings.pollingRate) {
-                pollingRate = newSettings.pollingRate;
-                startPolling();
-            }
-        }
+        if (changes.settings) startPolling(changes.settings.newValue?.pollingRate);
     }
 });
 
-// Load rules and settings on startup
 let pollingIntervalId = null;
-let pollingRate = 2000;
+let pollingRate;
 let focusLockUntil = 0;
 
 // Load rules and settings on startup
-chrome.storage.local.get(['autoOpenRules', 'hiddenRules', 'hiddenAppRules', 'settings'], (result) => {
+chrome.storage.local.get(['autoOpenRules', 'hiddenRules', 'hiddenAppRules', 'settings', 'dismissedTargets', 'inspectorTabs'], (result) => {
+    savedInspectors = result.inspectorTabs;
+    for (const id of result.dismissedTargets || []) dismissedTargets.add(id);
     if (result.autoOpenRules) autoOpenRules = result.autoOpenRules;
     if (result.hiddenRules) hiddenRules = result.hiddenRules;
     if (result.hiddenAppRules) hiddenAppRules = result.hiddenAppRules;
     
-    if (result.settings && result.settings.pollingRate) {
-        pollingRate = result.settings.pollingRate;
-    }
-    startPolling();
+    startPolling(result.settings?.pollingRate);
 });
 
-function startPolling() {
+function startPolling(rate) {
+    const nextRate = getPollingRate(rate);
+    if (pollingRate === nextRate) return;
+    pollingRate = nextRate;
     if (pollingIntervalId) clearInterval(pollingIntervalId);
     
     // Initial run
@@ -99,11 +104,28 @@ async function findAndConnectToPackages() {
             }
         } else {
             if (packagesTargetId) {
+                packagesSocket?.close();
                 packagesSocket = null;
                 packagesTargetId = null;
                 appState = []; // Clear state
                 broadcastState();
             }
+        }
+
+        // A worker restart loses the live map, including tabs opened manually.
+        if (savedInspectors?.length) {
+            const saved = savedInspectors;
+            savedInspectors = null;
+            const tabs = await chrome.tabs.query({ url: DASHBOARD_URL + 'devtools/*' });
+            for (const [id, tabId] of saved) {
+                const target = targets.find(t => t.id === id);
+                if (!target) continue;
+                const devToolsUrl = getDevToolsUrl(target.devtoolsFrontendUrl);
+                if (tabs.some(tab => tab.id === tabId && tab.url === devToolsUrl)) {
+                    openedTargets.set(id, { tabId, title: target.title, url: target.url, devToolsUrl });
+                }
+            }
+            broadcastOpenedTargets();
         }
 
         // 2. Handle Auto-Open Rules & Auto-Close
@@ -114,6 +136,7 @@ async function findAndConnectToPackages() {
 
     } catch (err) {
         if (packagesTargetId || packagesSocket) {
+            packagesSocket?.close();
             packagesSocket = null;
             packagesTargetId = null;
             appState = [];
@@ -122,102 +145,61 @@ async function findAndConnectToPackages() {
     }
 }
 
-function createDevToolsTab(url, active, callback) {
-    // Find the main dashboard tab to get its window ID
-    chrome.tabs.query({url: "http://localhost:54284/*"}, (tabs) => {
-        let createProperties = { url: url, active: active };
-        
-        if (tabs.length > 0) {
-            // Open in the same window as the dashboard
-            createProperties.windowId = tabs[0].windowId;
-        }
-
-        chrome.tabs.create(createProperties, (tab) => {
-            if (active) {
-                chrome.windows.update(tab.windowId, { focused: true });
-            }
-            if (callback) callback(tab);
-        });
-    });
+// Overwolf reports a frontend URL on chrome-devtools-frontend.appspot.com, but browsers block that
+// page's WebSocket to localhost (page CSP and Local Network Access). Open Overwolf's bundled copy instead.
+function getDevToolsUrl(devtoolsFrontendUrl) {
+    const { pathname, search } = new URL(devtoolsFrontendUrl, 'http://localhost:54284');
+    return 'http://localhost:54284/devtools/' + pathname.split('/').pop() + search;
 }
 
-function getRuleUrl(url) {
+async function openDevToolsTab(target, active) {
+    const { id, title, url, devtoolsFrontendUrl } = target;
+    if (openingTargets.has(id)) return;
+    openingTargets.add(id);
     try {
-        const urlObj = new URL(url);
-        urlObj.search = '';
-        urlObj.hash = '';
-        return urlObj.href;
-    } catch (e) {
-        return url.split('?')[0].split('#')[0];
-    }
-}
-
-function isRuleMatch(rule, title, url) {
-    let titleMatch = true;
-    if (rule.titlePattern) {
-        if (title === rule.titlePattern) {
-            titleMatch = true;
-        } else {
-            const isTitleUrl = title.includes('://');
-            const isRuleTitleUrl = rule.titlePattern.includes('://');
-            if (isTitleUrl && isRuleTitleUrl) {
-                titleMatch = getRuleUrl(title) === getRuleUrl(rule.titlePattern);
-            } else {
-                titleMatch = false;
-            }
+        const devToolsUrl = getDevToolsUrl(devtoolsFrontendUrl);
+        let [tab] = await chrome.tabs.query({ url: devToolsUrl });
+        if (!tab) {
+            const [dashboard] = await chrome.tabs.query({ url: DASHBOARD_URL });
+            tab = await chrome.tabs.create({ url: devToolsUrl, active, windowId: dashboard?.windowId });
+        } else if (active) {
+            await chrome.tabs.update(tab.id, { active: true });
         }
+        if (active) chrome.windows.update(tab.windowId, { focused: true });
+        if (openedTargets.get(id)?.tabId === tab.id) return;
+        openedTargets.set(id, { tabId: tab.id, title, url, devToolsUrl });
+        broadcastOpenedTargets();
+    } finally {
+        openingTargets.delete(id);
     }
-    
-    const targetUrl = getRuleUrl(url);
-    const urlMatch = rule.urlPattern ? (targetUrl === rule.urlPattern) : true;
-    
-    return titleMatch && urlMatch;
 }
 
 function checkAutoOpenRules(targets) {
     const currentTargetIds = new Set(targets.map(t => t.id));
 
-    // Cleanup history for closed targets
-    for (const id of autoOpenedHistory) {
-        if (!currentTargetIds.has(id)) {
-            autoOpenedHistory.delete(id);
-        }
+    // Only remember dismissals for this instance of an Overwolf window.
+    const previousSize = dismissedTargets.size;
+    for (const id of dismissedTargets) {
+        if (!currentTargetIds.has(id)) dismissedTargets.delete(id);
+    }
+    if (dismissedTargets.size !== previousSize) {
+        chrome.storage.local.set({ dismissedTargets: [...dismissedTargets] });
     }
 
-    const actions = {
-        close: [], // { tabId, targetId, info }
-        open: []   // { target, rule }
-    };
-
-    // 1. Identify Closes (Targets gone)
-    for (const [targetId, info] of openedTargets.entries()) {
-        if (!currentTargetIds.has(targetId)) {
-            const infoUrl = getRuleUrl(info.url);
-            // Check if rule still exists for this target
-            const matchingRule = autoOpenRules.find(rule => isRuleMatch(rule, info.title, info.url));
-
-            if (matchingRule && matchingRule.autoClose) {
-                actions.close.push({ tabId: info.tabId, targetId, info });
-            } else {
-                // Target disappeared but Auto-Close NOT active, keeping tab
-                // Move to lingeringTabs so we can close it later if the app restarts
-                lingeringTabs.push({ tabId: info.tabId, title: info.title, url: info.url });
-                // We still need to remove it from openedTargets, which happens in the execution phase
-                // But for the logic here, we just mark it for removal from openedTargets map
-                // Actually, let's handle the map cleanup in the execution phase
-            }
-        }
+    const actions = { close: [], open: [] };
+    let changed = false;
+    for (const [targetId, info] of openedTargets) {
+        if (currentTargetIds.has(targetId)) continue;
+        openedTargets.delete(targetId);
+        changed = true;
+        const rule = autoOpenRules.find(rule => isRuleMatch(rule, info.title, info.url));
+        if (rule?.autoClose) actions.close.push(info.tabId);
+        else lingeringTabs.push(info);
     }
+    if (changed) broadcastOpenedTargets();
 
-    // 2. Identify Opens (New targets)
     targets.forEach(target => {
-        // Skip if already opened
-        if (openedTargets.has(target.id)) return;
-
-        // Skip if previously auto-opened in this session (user might have closed it)
-        if (autoOpenedHistory.has(target.id)) return;
-
-        const targetUrl = getRuleUrl(target.url);
+        if (openedTargets.has(target.id) || dismissedTargets.has(target.id)) return;
 
         // Check if hidden by specific rule
         const isHiddenByRule = hiddenRules.some(rule => isRuleMatch(rule, target.title, target.url));
@@ -238,105 +220,24 @@ function checkAutoOpenRules(targets) {
         }
     });
 
-    // 3. Set Focus Lock if needed
-    // If we are going to open a tab with autoFocus, we lock the main tab focus
-    // to prevent the "Close" actions (or onRemoved events) from stealing focus back.
+    // Avoid switching back to the dashboard while replacing a focused inspector.
     const willAutoFocus = actions.open.some(a => a.rule.autoFocus);
     if (willAutoFocus) {
         focusLockUntil = Date.now() + 3000; // 3 seconds lock
     }
 
-    // 4. Execute Closes
-    // We process these first.
-    actions.close.forEach(a => {
-        chrome.tabs.remove(a.tabId, () => {
-            if (chrome.runtime.lastError) { /* Tab might be already closed */ }
-        });
-        openedTargets.delete(a.targetId);
-        // Explicit focusMainTab is now guarded by focusLockUntil inside the function
+    if (actions.close.length) {
+        chrome.tabs.remove(actions.close, () => void chrome.runtime.lastError);
         focusMainTab();
-    });
-
-    // Also cleanup openedTargets for those that moved to lingeringTabs
-    // (We iterated openedTargets above, so we need to do this carefully)
-    for (const [targetId, info] of openedTargets.entries()) {
-        if (!currentTargetIds.has(targetId)) {
-            // If it wasn't in actions.close, it means it moved to lingeringTabs
-            // We need to remove it from openedTargets
-            if (!actions.close.some(a => a.targetId === targetId)) {
-                openedTargets.delete(targetId);
-            }
-        }
     }
-
-    if (actions.close.length > 0 || openedTargets.size !== actions.close.length) {
-        broadcastOpenedTargets();
+    for (const { target, rule } of actions.open) {
+        lingeringTabs = lingeringTabs.filter(info => {
+            if (!isRuleMatch(rule, info.title, info.url)) return true;
+            chrome.tabs.remove(info.tabId, () => void chrome.runtime.lastError);
+            return false;
+        });
+        openDevToolsTab(target, !!rule.autoFocus);
     }
-
-    // 5. Execute Opens
-    actions.open.forEach(a => {
-        const { target, rule } = a;
-        
-        // Mark as handled immediately to prevent double opening
-        autoOpenedHistory.add(target.id);
-
-        const doOpen = () => {
-            // Check for lingering tabs that match this rule and close them
-            const tabsToClose = [];
-            lingeringTabs = lingeringTabs.filter(tabInfo => {
-                const titleMatch = rule.titlePattern ? tabInfo.title === rule.titlePattern : true;
-                const urlMatch = rule.urlPattern ? tabInfo.url === rule.urlPattern : true;
-                
-                if (titleMatch && urlMatch) {
-                    tabsToClose.push(tabInfo.tabId);
-                    return false; // Remove from lingeringTabs
-                }
-                return true; // Keep in lingeringTabs
-            });
-
-            tabsToClose.forEach(tid => chrome.tabs.remove(tid, () => { if(chrome.runtime.lastError){} }));
-
-            let fullUrl = target.devtoolsFrontendUrl;
-            if (fullUrl && !fullUrl.startsWith('http')) {
-                fullUrl = 'http://localhost:54284' + (fullUrl.startsWith('/') ? '' : '/') + fullUrl;
-            }
-
-            // Check if a tab with this URL already exists (to prevent duplicates on reload)
-            chrome.tabs.query({ url: fullUrl }, (existingTabs) => {
-                if (existingTabs.length > 0) {
-                    const existingTab = existingTabs[0];
-                    openedTargets.set(target.id, { tabId: existingTab.id, title: target.title, url: target.url });
-                    broadcastOpenedTargets();
-                    return;
-                }
-
-                const shouldFocus = rule.autoFocus || false;
-
-                createDevToolsTab(fullUrl, shouldFocus, (tab) => {
-                    openedTargets.set(target.id, { tabId: tab.id, title: target.title, url: target.url });
-                    broadcastOpenedTargets();
-                });
-            });
-        };
-
-        // If we closed something in this cycle, give a small breathing room before opening
-        // This helps with the "Relaunch" scenario where the old window is closing and new one opening
-        if (actions.close.length > 0) {
-            setTimeout(doOpen, 200);
-        } else {
-            doOpen();
-        }
-    });
-}
-
-function decodeHtml(html) {
-    if (!html) return '';
-    return html
-        .replace(/&amp;/g, "&")
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&quot;/g, "\"")
-        .replace(/&#039;/g, "'");
 }
 
 function connectToPackages(wsUrl) {
@@ -344,12 +245,13 @@ function connectToPackages(wsUrl) {
         packagesSocket.close();
     }
 
-    packagesSocket = new WebSocket(wsUrl);
+    const socket = new WebSocket(wsUrl);
+    packagesSocket = socket;
 
-    packagesSocket.onopen = () => {
+    socket.onopen = () => {
         // Send Sanity Check
         const sanityScript = CdpScripts.getSanityCheckScript();
-        packagesSocket.send(JSON.stringify({
+        socket.send(JSON.stringify({
             id: 9001,
             method: "Runtime.evaluate",
             params: { expression: sanityScript, returnByValue: true }
@@ -358,7 +260,7 @@ function connectToPackages(wsUrl) {
         scrapeApps();
     };
 
-    packagesSocket.onmessage = (event) => {
+    socket.onmessage = (event) => {
         const data = JSON.parse(event.data);
         
         // Scraping result
@@ -402,7 +304,9 @@ function connectToPackages(wsUrl) {
         }
     };
 
-    packagesSocket.onclose = () => {
+    socket.onclose = () => {
+        // A replaced socket closes late and must not clear the state of its successor
+        if (packagesSocket !== socket) return;
         packagesSocket = null;
         packagesTargetId = null;
         appState = [];
@@ -427,7 +331,7 @@ function scrapeApps() {
 }
 
 function broadcastState() {
-    chrome.tabs.query({url: "http://localhost:54284/*"}, (tabs) => {
+    chrome.tabs.query({url: DASHBOARD_URL}, (tabs) => {
         for (const tab of tabs) {
             chrome.tabs.sendMessage(tab.id, {
                 type: "APP_STATE", 
@@ -448,7 +352,9 @@ function broadcastState() {
 
 function broadcastOpenedTargets() {
     const targets = Array.from(openedTargets.keys());
-    chrome.tabs.query({url: "http://localhost:54284/*"}, (tabs) => {
+    // Keep only IDs on disk. Recheck the live target and exact tab URL before reusing either.
+    chrome.storage.local.set({ inspectorTabs: targets.map(id => [id, openedTargets.get(id).tabId]) });
+    chrome.tabs.query({url: DASHBOARD_URL}, (tabs) => {
         for (const tab of tabs) {
             chrome.tabs.sendMessage(tab.id, {
                 type: "OPENED_TARGETS_UPDATE", 
@@ -458,34 +364,6 @@ function broadcastOpenedTargets() {
                 if (chrome.runtime.lastError) {
                     // Content script not ready
                 }
-            });
-        }
-    });
-}
-
-function openDevToolsTab(targetId, title, url, devtoolsFrontendUrl) {
-    // Ensure the URL is absolute
-    let fullUrl = devtoolsFrontendUrl;
-    if (fullUrl && !fullUrl.startsWith('http')) {
-        fullUrl = 'http://localhost:54284' + (fullUrl.startsWith('/') ? '' : '/') + fullUrl;
-    }
-
-    // Check if a tab with this URL already exists
-    chrome.tabs.query({ url: fullUrl }, (tabs) => {
-        if (tabs.length > 0) {
-            // Tab exists, focus it
-            const tab = tabs[0];
-            chrome.tabs.update(tab.id, { active: true });
-            chrome.windows.update(tab.windowId, { focused: true });
-            
-            // Update our internal state just in case
-            openedTargets.set(targetId, { tabId: tab.id, title, url });
-            broadcastOpenedTargets();
-        } else {
-            // Tab doesn't exist, create it
-            createDevToolsTab(fullUrl, true, (tab) => {
-                openedTargets.set(targetId, { tabId: tab.id, title, url });
-                broadcastOpenedTargets();
             });
         }
     });
@@ -541,41 +419,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
     }
     if (request.type === "CLOSE_DEVTOOLS_TAB") {
-        const { targetId } = request;
-        if (openedTargets.has(targetId)) {
-            const info = openedTargets.get(targetId);
-            chrome.tabs.remove(info.tabId, () => {
-                if (chrome.runtime.lastError) {
-                    // Tab might be already closed
-                }
-                openedTargets.delete(targetId);
-                broadcastOpenedTargets();
-            });
-        }
+        const info = openedTargets.get(request.targetId);
+        if (info) chrome.tabs.remove(info.tabId, () => void chrome.runtime.lastError);
     }
     if (request.type === "OPEN_DEVTOOLS") {
-        const { targetId, url, title, devtoolsFrontendUrl } = request;
-        
-        if (openedTargets.has(targetId)) {
-            const info = openedTargets.get(targetId);
-            chrome.tabs.get(info.tabId, (tab) => {
-                if (chrome.runtime.lastError || !tab) {
-                    // Tab closed externally
-                    openDevToolsTab(targetId, title, url, devtoolsFrontendUrl);
-                } else {
-                    chrome.tabs.update(info.tabId, { active: true });
-                    chrome.windows.update(tab.windowId, { focused: true });
-                }
-            });
-        } else {
-            openDevToolsTab(targetId, title, url, devtoolsFrontendUrl);
-        }
+        openDevToolsTab({ ...request, id: request.targetId }, true);
     }
     if (request.type === "RELAUNCH_APP") {
         controlApp(request.appId, "Relaunch");
     }
     if (request.type === "CONTROL_APP") {
-        controlApp(request.appId, request.action, request.extra);
+        controlApp(request.appId, request.action);
     }
     if (request.type === "INSTALL_OPK") {
         clickPackageButton('.file-upload.opk button');
@@ -627,6 +481,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.type === "OPEN_URL") {
         chrome.tabs.create({ url: request.url });
     }
+    // Explicitly enabling Auto-Open again overrides a previous manual close.
+    if ((request.type === "SET_AUTO_FOCUS" || (request.type === "TOGGLE_RULE_FLAG" && request.flag === 'autoOpen'))
+        && request.value && dismissedTargets.delete(request.targetId)) {
+        chrome.storage.local.set({ dismissedTargets: [...dismissedTargets] });
+    }
     if (request.type === "TOGGLE_RULE_FLAG") {
         const { titlePattern, urlPattern, flag, value } = request;
         let ruleIndex = autoOpenRules.findIndex(r => isRuleMatch(r, titlePattern, urlPattern));
@@ -638,6 +497,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             autoOpenRules.push(newRule);
         } else {
             autoOpenRules[ruleIndex][flag] = value;
+            // Turning off Auto-Open also turns off Auto-Focus
+            if (flag === 'autoOpen' && !value) autoOpenRules[ruleIndex].autoFocus = false;
         }
         chrome.storage.local.set({autoOpenRules});
     }
@@ -723,6 +584,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             
         return true; // Async response
     }
+    if (request.type === "GET_CHANGELOG") {
+        // Several dashboards can see the update flag before the first fetch finishes.
+        if (request.automatic && changelogClaimed) {
+            sendResponse(null);
+            return;
+        }
+        changelogClaimed = true;
+        fetch(chrome.runtime.getURL('CHANGELOG.md'))
+            .then(r => r.text())
+            .then(sendResponse);
+        return true; // Async response
+    }
     if (request.type === "FETCH_MANIFEST") {
         const { appId } = request;
         fetchManifestViaCDP(appId).then(data => {
@@ -740,10 +613,9 @@ function fetchManifestViaCDP(appId) {
             return;
         }
 
-        const reqId = 5000 + Math.floor(Math.random() * 10000);
+        const reqId = nextManifestId++;
         pendingManifestRequests.set(reqId, resolve);
 
-        // Enhanced script with logging inside the Packages window context
         const script = CdpScripts.getManifestFetchScript(appId);
 
         packagesSocket.send(JSON.stringify({
@@ -772,7 +644,7 @@ function clickPackageButton(selector) {
     const script = CdpScripts.getClickScript(selector);
     
     packagesSocket.send(JSON.stringify({
-        id: Math.floor(Math.random() * 100000),
+        id: 4001,
         method: "Runtime.evaluate",
         params: {
             expression: script,
@@ -781,13 +653,13 @@ function clickPackageButton(selector) {
     }));
 }
 
-function controlApp(appId, actionName, extraData) {
+function controlApp(appId, actionName) {
     if (!packagesSocket || packagesSocket.readyState !== WebSocket.OPEN) {
         console.error("Cannot control app: Socket not connected");
         return;
     }
     
-    const script = CdpScripts.getControlScript(appId, actionName, extraData);
+    const script = CdpScripts.getControlScript(appId, actionName);
     
     packagesSocket.send(JSON.stringify({
         id: 2001,
@@ -799,10 +671,7 @@ function controlApp(appId, actionName, extraData) {
 function openFolder(path) {
     if (!packagesSocket || packagesSocket.readyState !== WebSocket.OPEN) return;
     
-    // Escape backslashes for the JS string context
-    const escapedPath = path.replace(/\\/g, '\\\\');
-    
-    const script = CdpScripts.getOpenFolderScript(escapedPath);
+    const script = CdpScripts.getOpenFolderScript(path);
     
     packagesSocket.send(JSON.stringify({
         id: 3001,
@@ -816,7 +685,7 @@ function focusMainTab() {
     // do not steal focus back to the main tab.
     if (Date.now() < focusLockUntil) return;
 
-    chrome.tabs.query({url: "http://localhost:54284/*"}, (tabs) => {
+    chrome.tabs.query({url: DASHBOARD_URL}, (tabs) => {
         if (tabs.length > 0) {
             const tab = tabs[0];
             chrome.tabs.update(tab.id, { active: true });
@@ -899,48 +768,35 @@ function identifyOverwolfWindows(targets) {
 }
 
 // Show Release Notes on Update
-chrome.runtime.onInstalled.addListener((details) => {
-    if (details.reason === 'update') {
-        chrome.storage.local.set({ showChangelog: true });
+chrome.runtime.onInstalled.addListener(async (details) => {
+    if (details.reason !== 'update') return;
+    if (details.previousVersion !== chrome.runtime.getManifest().version) {
+        await chrome.storage.local.set({ showChangelog: true });
+    }
+    // Both extension reloads and updates disconnect existing dashboards.
+    const tabs = await chrome.tabs.query({url: DASHBOARD_URL});
+    for (const tab of tabs) {
+        chrome.tabs.reload(tab.id, () => void chrome.runtime.lastError);
     }
 });
 
 // --- Action Button Logic ---
 
-const DASHBOARD_URL_PREFIX = 'http://localhost:54284';
-
-chrome.action.onClicked.addListener((tab) => {
-    const dashboardUrl = 'http://localhost:54284/';
-    
-    chrome.tabs.query({ url: dashboardUrl + '*' }, (tabs) => {
-        const dashboardTab = tabs.find(t => !t.url.includes('/devtools/'));
-        
+chrome.action.onClicked.addListener(() => {
+    chrome.tabs.query({ url: DASHBOARD_URL }, ([dashboardTab]) => {
         if (dashboardTab) {
             chrome.tabs.update(dashboardTab.id, { active: true });
             chrome.windows.update(dashboardTab.windowId, { focused: true });
         } else {
-            chrome.tabs.create({ url: dashboardUrl });
+            chrome.tabs.create({ url: DASHBOARD_URL });
         }
     });
 });
 
-function updateActionPopup(tabId, url) {
-    if (url && url.startsWith(DASHBOARD_URL_PREFIX) && !url.includes('/devtools/')) {
-        chrome.action.setPopup({ tabId: tabId, popup: 'src/popup/popup.html' });
-    } else {
-        chrome.action.setPopup({ tabId: tabId, popup: '' });
+chrome.tabs.onUpdated.addListener((tabId, { url, status }, tab) => {
+    if (url) untrackTab(tabId, url);
+    // Navigation clears per-tab action settings, even when reloading the same URL.
+    if (status === 'complete' && tab.url === DASHBOARD_URL) {
+        chrome.action.setPopup({ tabId, popup: 'src/popup/popup.html' }, () => void chrome.runtime.lastError);
     }
-}
-
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (tab.url) {
-        updateActionPopup(tabId, tab.url);
-    }
-});
-
-chrome.tabs.onActivated.addListener((activeInfo) => {
-    chrome.tabs.get(activeInfo.tabId, (tab) => {
-        if (chrome.runtime.lastError) return;
-        updateActionPopup(activeInfo.tabId, tab.url);
-    });
 });

@@ -19,7 +19,7 @@
         </header>
         <div class="form-group">
             <label for="pollingRate">Polling Rate (ms)</label>
-            <input type="number" id="pollingRate" min="500" step="100" value="2000">
+            <input type="number" id="pollingRate" min="500" max="2147483647" required value="2000">
             <div class="help-text">How often to check for new apps/windows.</div>
         </div>
 
@@ -73,6 +73,7 @@
             Vibe Coded by Tsury, 2026
         </div>
     </div>
+    <script src="../shared.js"></script>
     <script src="popup.js"></script>
 
     <!-- Modal -->

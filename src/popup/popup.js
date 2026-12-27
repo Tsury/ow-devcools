@@ -16,6 +16,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let hiddenRules = [];
     let hiddenAppRules = [];
     let currentTheme = 'dark';
+    let savedRate = rateInput.valueAsNumber;
+    let statusTimeout;
 
     // Modal Logic
     downloadScriptBtn.addEventListener('click', () => {
@@ -78,9 +80,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Load settings
     chrome.storage.local.get(['settings', 'hiddenRules', 'hiddenAppRules'], (result) => {
         if (result.settings) {
-            if (result.settings.pollingRate) {
-                rateInput.value = result.settings.pollingRate;
-            }
+            rateInput.value = savedRate = getPollingRate(result.settings.pollingRate);
             if (result.settings.showWindowsOfHiddenApps !== undefined) {
                 showHiddenAppsWindowsCheckbox.checked = result.settings.showWindowsOfHiddenApps;
             }
@@ -90,7 +90,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (result.hiddenRules) {
             hiddenRules = result.hiddenRules;
-            renderHiddenList();
         }
         if (result.hiddenAppRules) {
             hiddenAppRules = result.hiddenAppRules;
@@ -108,8 +107,8 @@ document.addEventListener('DOMContentLoaded', () => {
         hiddenList.innerHTML = hiddenRules.map((rule, index) => `
             <div class="hidden-item">
                 <div class="hidden-info">
-                    <div class="hidden-title">${rule.niceName || rule.titlePattern || 'Any Title'}</div>
-                    <div class="hidden-url">${rule.urlPattern || 'Any URL'}</div>
+                    <div class="hidden-title">${rule.niceName ? escapeHtml(rule.niceName) : escapeDebuggerTitle(rule.titlePattern || 'Any Title')}</div>
+                    <div class="hidden-url">${escapeHtml(rule.urlPattern || 'Any URL')}</div>
                 </div>
                 <button class="restore-btn" data-index="${index}" title="Restore this window">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
@@ -139,7 +138,7 @@ document.addEventListener('DOMContentLoaded', () => {
         hiddenAppsList.innerHTML = hiddenAppRules.map((rule, index) => `
             <div class="hidden-item">
                 <div class="hidden-info">
-                    <div class="hidden-title">${(typeof rule === 'string' ? rule : rule.name) || rule.id || 'Unknown App'}</div>
+                    <div class="hidden-title">${escapeHtml((typeof rule === 'string' ? rule : rule.name) || rule.id || 'Unknown App')}</div>
                 </div>
                 <button class="restore-app-btn restore-btn" data-index="${index}" title="Restore this app">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
@@ -161,22 +160,22 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function saveSettings() {
-        const pollingRate = parseInt(rateInput.value, 10);
+        const pollingRate = rateInput.valueAsNumber;
         const showWindowsOfHiddenApps = showHiddenAppsWindowsCheckbox.checked;
         const showUnmatchedWindows = showUnmatchedCheckbox.checked;
         
-        if (pollingRate < 500) {
-            showStatus('Rate must be at least 500ms', 'error');
+        if (!rateInput.validity.valid) {
+            rateInput.value = savedRate;
+            showStatus('Enter whole milliseconds from 500 to 2147483647', 'error');
             return;
         }
+        savedRate = pollingRate;
 
         chrome.storage.local.get(['settings'], (result) => {
             const currentSettings = result.settings || {};
             const newSettings = { ...currentSettings, pollingRate, showWindowsOfHiddenApps, showUnmatchedWindows };
             
             chrome.storage.local.set({ settings: newSettings }, () => {
-                // Notify background script to update immediately
-                chrome.runtime.sendMessage({ type: "SETTINGS_UPDATED", settings: newSettings });
                 showStatus('Saved', 'success');
             });
         });
@@ -194,7 +193,8 @@ document.addEventListener('DOMContentLoaded', () => {
     function showStatus(msg, type) {
         status.textContent = msg;
         status.className = 'status ' + type;
-        setTimeout(() => {
+        clearTimeout(statusTimeout);
+        statusTimeout = setTimeout(() => {
             status.textContent = '';
             status.className = 'status';
         }, 2000);
