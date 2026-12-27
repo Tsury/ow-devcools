@@ -81,7 +81,9 @@ document.addEventListener('DOMContentLoaded', () => {
     chrome.storage.local.get(['settings', 'hiddenRules', 'hiddenAppRules'], (result) => {
         if (result.settings) {
             if (result.settings.pollingRate) {
-                rateInput.value = savedRate = result.settings.pollingRate;
+                rateInput.value = result.settings.pollingRate;
+                if (rateInput.validity.valid) savedRate = rateInput.valueAsNumber;
+                else rateInput.value = savedRate;
             }
             if (result.settings.showWindowsOfHiddenApps !== undefined) {
                 showHiddenAppsWindowsCheckbox.checked = result.settings.showWindowsOfHiddenApps;
