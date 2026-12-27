@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.31] - 2026-12-27
 * Fix: DevTools opens again on current Overwolf versions, using the copy bundled with Overwolf
 * Fix: What's New opens from the gift button and appears once after a version update
 * Fix: Open dashboards and their Settings popup keep working after an extension update or page reload
