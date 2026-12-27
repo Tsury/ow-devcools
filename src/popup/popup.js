@@ -80,11 +80,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Load settings
     chrome.storage.local.get(['settings', 'hiddenRules', 'hiddenAppRules'], (result) => {
         if (result.settings) {
-            if (result.settings.pollingRate) {
-                rateInput.value = result.settings.pollingRate;
-                if (rateInput.validity.valid) savedRate = rateInput.valueAsNumber;
-                else rateInput.value = savedRate;
-            }
+            rateInput.value = savedRate = getPollingRate(result.settings.pollingRate);
             if (result.settings.showWindowsOfHiddenApps !== undefined) {
                 showHiddenAppsWindowsCheckbox.checked = result.settings.showWindowsOfHiddenApps;
             }
@@ -102,10 +98,6 @@ document.addEventListener('DOMContentLoaded', () => {
         renderHiddenAppsList();
     });
 
-    function escapeHtml(text) {
-        return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    }
-
     function renderHiddenList() {
         if (hiddenRules.length === 0) {
             hiddenList.innerHTML = '<div class="empty-msg">No hidden windows.</div>';
@@ -115,7 +107,7 @@ document.addEventListener('DOMContentLoaded', () => {
         hiddenList.innerHTML = hiddenRules.map((rule, index) => `
             <div class="hidden-item">
                 <div class="hidden-info">
-                    <div class="hidden-title">${rule.niceName ? escapeHtml(rule.niceName) : rule.titlePattern || 'Any Title'}</div>
+                    <div class="hidden-title">${rule.niceName ? escapeHtml(rule.niceName) : escapeDebuggerTitle(rule.titlePattern || 'Any Title')}</div>
                     <div class="hidden-url">${escapeHtml(rule.urlPattern || 'Any URL')}</div>
                 </div>
                 <button class="restore-btn" data-index="${index}" title="Restore this window">

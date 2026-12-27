@@ -1,7 +1,7 @@
 // Background Service Worker
 // Handles CDP connections and Tab management
 
-importScripts('cdp-scripts.js');
+importScripts('../shared.js', 'cdp-scripts.js');
 
 const DASHBOARD_URL = 'http://localhost:54284/';
 let changelogClaimed = false;
@@ -52,19 +52,12 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
         if (changes.hiddenAppRules) {
             hiddenAppRules = changes.hiddenAppRules.newValue || [];
         }
-        if (changes.settings) {
-            const newSettings = changes.settings.newValue || {};
-            if (newSettings.pollingRate) {
-                pollingRate = newSettings.pollingRate;
-                startPolling();
-            }
-        }
+        if (changes.settings) startPolling(changes.settings.newValue?.pollingRate);
     }
 });
 
-// Load rules and settings on startup
 let pollingIntervalId = null;
-let pollingRate = 2000;
+let pollingRate;
 let focusLockUntil = 0;
 
 // Load rules and settings on startup
@@ -74,13 +67,13 @@ chrome.storage.local.get(['autoOpenRules', 'hiddenRules', 'hiddenAppRules', 'set
     if (result.hiddenRules) hiddenRules = result.hiddenRules;
     if (result.hiddenAppRules) hiddenAppRules = result.hiddenAppRules;
     
-    if (result.settings && result.settings.pollingRate) {
-        pollingRate = result.settings.pollingRate;
-    }
-    startPolling();
+    startPolling(result.settings?.pollingRate);
 });
 
-function startPolling() {
+function startPolling(rate) {
+    const nextRate = getPollingRate(rate);
+    if (pollingRate === nextRate) return;
+    pollingRate = nextRate;
     if (pollingIntervalId) clearInterval(pollingIntervalId);
     
     // Initial run
@@ -160,39 +153,6 @@ async function openDevToolsTab(target, active) {
     } finally {
         openingTargets.delete(id);
     }
-}
-
-function getRuleUrl(url) {
-    try {
-        const urlObj = new URL(url);
-        urlObj.search = '';
-        urlObj.hash = '';
-        return urlObj.href;
-    } catch (e) {
-        return url.split('?')[0].split('#')[0];
-    }
-}
-
-function isRuleMatch(rule, title, url) {
-    let titleMatch = true;
-    if (rule.titlePattern) {
-        if (title === rule.titlePattern) {
-            titleMatch = true;
-        } else {
-            const isTitleUrl = title.includes('://');
-            const isRuleTitleUrl = rule.titlePattern.includes('://');
-            if (isTitleUrl && isRuleTitleUrl) {
-                titleMatch = getRuleUrl(title) === getRuleUrl(rule.titlePattern);
-            } else {
-                titleMatch = false;
-            }
-        }
-    }
-    
-    const targetUrl = getRuleUrl(url);
-    const urlMatch = rule.urlPattern ? (targetUrl === rule.urlPattern) : true;
-    
-    return titleMatch && urlMatch;
 }
 
 function checkAutoOpenRules(targets) {

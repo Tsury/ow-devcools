@@ -269,12 +269,12 @@ function startDashboardLogic() {
     poll();
     
     // Polling Loop
-    chrome.storage.local.get('settings', (result) => startPolling(result.settings?.pollingRate || 2000));
+    chrome.storage.local.get('settings', (result) => startPolling(result.settings?.pollingRate));
 }
 
 function startPolling(rate) {
     clearInterval(pollInterval);
-    pollInterval = setInterval(poll, rate);
+    pollInterval = setInterval(poll, getPollingRate(rate));
 }
 
 function poll() {
@@ -853,49 +853,6 @@ function renderAppsList(apps) {
     `}).join('');
 }
 
-// App names, manifest values and URL parameters come from installed apps. Target titles are not
-// passed through here: the debugger's /json/list already returns them HTML-escaped.
-function escapeHtml(text) {
-    return String(text)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
-
-function getRuleUrl(url) {
-    try {
-        const urlObj = new URL(url);
-        urlObj.search = '';
-        urlObj.hash = '';
-        return urlObj.href;
-    } catch (e) {
-        return url.split('?')[0].split('#')[0];
-    }
-}
-
-function isRuleMatch(rule, title, url) {
-    let titleMatch = true;
-    if (rule.titlePattern) {
-        if (title === rule.titlePattern) {
-            titleMatch = true;
-        } else {
-            const isTitleUrl = title.includes('://');
-            const isRuleTitleUrl = rule.titlePattern.includes('://');
-            if (isTitleUrl && isRuleTitleUrl) {
-                titleMatch = getRuleUrl(title) === getRuleUrl(rule.titlePattern);
-            } else {
-                titleMatch = false;
-            }
-        }
-    }
-    
-    const targetUrl = getRuleUrl(url);
-    const urlMatch = rule.urlPattern ? (targetUrl === rule.urlPattern) : true;
-    
-    return titleMatch && urlMatch;
-}
-
 function renderTargetsList(targets) {
     if (!isConnected) return '<div class="empty-state">Waiting for Packages window...<br><span style="font-size:12px; opacity:0.7; display:block; margin-top:5px">Please open the Overwolf Packages window to continue.</span></div>';
     
@@ -1043,7 +1000,8 @@ function renderTargetsList(targets) {
             }
 
         } else {
-            headerContent = `<span title="${t.title}">${t.title}</span>`;
+            const title = escapeDebuggerTitle(t.title);
+            headerContent = `<span title="${title}">${title}</span>`;
         }
 
         return `
@@ -1526,7 +1484,9 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
                 showUnmatchedWindows = newSettings.showUnmatchedWindows;
             }
             // Only the dashboard polls; DevTools pages share this script
-            if (pollInterval && newSettings.pollingRate) startPolling(newSettings.pollingRate);
+            if (pollInterval && newSettings.pollingRate !== changes.settings.oldValue?.pollingRate) {
+                startPolling(newSettings.pollingRate);
+            }
             renderDashboard();
         }
     }

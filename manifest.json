@@ -20,6 +20,7 @@
         "http://localhost:54284/"
       ],
       "js": [
+        "src/shared.js",
         "src/content/content.js"
       ],
       "css": [
