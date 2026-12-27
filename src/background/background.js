@@ -9,9 +9,10 @@ let packagesSocket = null;
 let packagesTargetId = null;
 let appState = [];
 let packagesSettings = {};
-let openedTargets = new Map(); // targetId -> { tabId, title, url }
-let lingeringTabs = []; // { tabId, title, url } - tabs that were opened but target died (and not auto-closed)
-let autoOpenedHistory = new Set(); // targetId
+const openedTargets = new Map(); // targetId -> { tabId, title, url, devToolsUrl }
+const openingTargets = new Set();
+const dismissedTargets = new Set();
+let lingeringTabs = []; // DevTools kept open after the target disappeared
 let pendingManifestRequests = new Map(); // reqId -> resolve
 let autoOpenRules = []; // Global rules array
 let hiddenRules = [];
@@ -19,19 +20,24 @@ let hiddenAppRules = [];
 let targetIdentityCache = new Map(); // targetId -> windowName
 let identifyingTargets = new Set(); // targetId
 
-// Track tab closures to update state
-chrome.tabs.onRemoved.addListener((tabId) => {
-    for (const [targetId, info] of openedTargets.entries()) {
-        if (info.tabId === tabId) {
-            openedTargets.delete(targetId);
-            broadcastOpenedTargets();
-            focusMainTab();
-            break;
+// A tab ID can outlive the inspector that occupied it. Release it on navigation too.
+function untrackTab(tabId, newUrl) {
+    const abandoned = info => info.tabId === tabId && info.devToolsUrl !== newUrl;
+    lingeringTabs = lingeringTabs.filter(info => !abandoned(info));
+    for (const [targetId, info] of openedTargets) {
+        if (!abandoned(info)) continue;
+        openedTargets.delete(targetId);
+        if (autoOpenRules.some(rule => rule.autoOpen && isRuleMatch(rule, info.title, info.url))) {
+            dismissedTargets.add(targetId);
+            chrome.storage.local.set({ dismissedTargets: [...dismissedTargets] });
         }
+        broadcastOpenedTargets();
+        if (!newUrl) focusMainTab();
+        break;
     }
-    // Cleanup lingering tabs
-    lingeringTabs = lingeringTabs.filter(t => t.tabId !== tabId);
-});
+}
+
+chrome.tabs.onRemoved.addListener(tabId => untrackTab(tabId));
 
 // Listen for storage changes (e.g. from Popup/Content)
 chrome.storage.onChanged.addListener((changes, namespace) => {
@@ -61,7 +67,8 @@ let pollingRate = 2000;
 let focusLockUntil = 0;
 
 // Load rules and settings on startup
-chrome.storage.local.get(['autoOpenRules', 'hiddenRules', 'hiddenAppRules', 'settings'], (result) => {
+chrome.storage.local.get(['autoOpenRules', 'hiddenRules', 'hiddenAppRules', 'settings', 'dismissedTargets'], (result) => {
+    for (const id of result.dismissedTargets || []) dismissedTargets.add(id);
     if (result.autoOpenRules) autoOpenRules = result.autoOpenRules;
     if (result.hiddenRules) hiddenRules = result.hiddenRules;
     if (result.hiddenAppRules) hiddenAppRules = result.hiddenAppRules;
@@ -133,23 +140,26 @@ function getDevToolsUrl(devtoolsFrontendUrl) {
     return 'http://localhost:54284/devtools/' + pathname.split('/').pop() + search;
 }
 
-function createDevToolsTab(url, active, callback) {
-    // Find the main dashboard tab to get its window ID
-    chrome.tabs.query({url: DASHBOARD_URL}, (tabs) => {
-        let createProperties = { url: url, active: active };
-        
-        if (tabs.length > 0) {
-            // Open in the same window as the dashboard
-            createProperties.windowId = tabs[0].windowId;
+async function openDevToolsTab(target, active) {
+    const { id, title, url, devtoolsFrontendUrl } = target;
+    if (openingTargets.has(id)) return;
+    openingTargets.add(id);
+    try {
+        const devToolsUrl = getDevToolsUrl(devtoolsFrontendUrl);
+        const [existing] = await chrome.tabs.query({ url: devToolsUrl });
+        let tab = existing;
+        if (!tab) {
+            const [dashboard] = await chrome.tabs.query({ url: DASHBOARD_URL });
+            tab = await chrome.tabs.create({ url: devToolsUrl, active, windowId: dashboard?.windowId });
+        } else if (active) {
+            await chrome.tabs.update(tab.id, { active: true });
         }
-
-        chrome.tabs.create(createProperties, (tab) => {
-            if (active) {
-                chrome.windows.update(tab.windowId, { focused: true });
-            }
-            if (callback) callback(tab);
-        });
-    });
+        if (active) chrome.windows.update(tab.windowId, { focused: true });
+        openedTargets.set(id, { tabId: tab.id, title, url, devToolsUrl });
+        broadcastOpenedTargets();
+    } finally {
+        openingTargets.delete(id);
+    }
 }
 
 function getRuleUrl(url) {
@@ -188,44 +198,30 @@ function isRuleMatch(rule, title, url) {
 function checkAutoOpenRules(targets) {
     const currentTargetIds = new Set(targets.map(t => t.id));
 
-    // Cleanup history for closed targets
-    for (const id of autoOpenedHistory) {
-        if (!currentTargetIds.has(id)) {
-            autoOpenedHistory.delete(id);
-        }
+    // Only remember dismissals for this instance of an Overwolf window.
+    const previousSize = dismissedTargets.size;
+    for (const id of dismissedTargets) {
+        if (!currentTargetIds.has(id)) dismissedTargets.delete(id);
+    }
+    if (dismissedTargets.size !== previousSize) {
+        chrome.storage.local.set({ dismissedTargets: [...dismissedTargets] });
     }
 
-    const actions = {
-        close: [], // { tabId, targetId, info }
-        open: []   // { target, rule }
-    };
-
-    // 1. Identify Closes (Targets gone)
-    for (const [targetId, info] of openedTargets.entries()) {
-        if (!currentTargetIds.has(targetId)) {
-            // Check if rule still exists for this target
-            const matchingRule = autoOpenRules.find(rule => isRuleMatch(rule, info.title, info.url));
-
-            if (matchingRule && matchingRule.autoClose) {
-                actions.close.push({ tabId: info.tabId, targetId, info });
-            } else {
-                // Target disappeared but Auto-Close NOT active, keeping tab
-                // Move to lingeringTabs so we can close it later if the app restarts
-                lingeringTabs.push({ tabId: info.tabId, title: info.title, url: info.url });
-                // We still need to remove it from openedTargets, which happens in the execution phase
-                // But for the logic here, we just mark it for removal from openedTargets map
-                // Actually, let's handle the map cleanup in the execution phase
-            }
-        }
+    const actions = { close: [], open: [] };
+    let changed = false;
+    for (const [targetId, info] of openedTargets) {
+        if (currentTargetIds.has(targetId)) continue;
+        openedTargets.delete(targetId);
+        changed = true;
+        const rule = autoOpenRules.find(rule => isRuleMatch(rule, info.title, info.url));
+        if (rule?.autoClose) actions.close.push(info.tabId);
+        else lingeringTabs.push(info);
     }
+    if (changed) broadcastOpenedTargets();
 
     // 2. Identify Opens (New targets)
     targets.forEach(target => {
-        // Skip if already opened
-        if (openedTargets.has(target.id)) return;
-
-        // Skip if previously auto-opened in this session (user might have closed it)
-        if (autoOpenedHistory.has(target.id)) return;
+        if (openedTargets.has(target.id) || dismissedTargets.has(target.id)) return;
 
         // Check if hidden by specific rule
         const isHiddenByRule = hiddenRules.some(rule => isRuleMatch(rule, target.title, target.url));
@@ -254,81 +250,18 @@ function checkAutoOpenRules(targets) {
         focusLockUntil = Date.now() + 3000; // 3 seconds lock
     }
 
-    // 4. Execute Closes
-    // We process these first.
-    actions.close.forEach(a => {
-        chrome.tabs.remove(a.tabId, () => {
-            if (chrome.runtime.lastError) { /* Tab might be already closed */ }
-        });
-        openedTargets.delete(a.targetId);
-        // Explicit focusMainTab is now guarded by focusLockUntil inside the function
+    if (actions.close.length) {
+        chrome.tabs.remove(actions.close, () => void chrome.runtime.lastError);
         focusMainTab();
-    });
-
-    // Also cleanup openedTargets for those that moved to lingeringTabs
-    // (We iterated openedTargets above, so we need to do this carefully)
-    for (const [targetId, info] of openedTargets.entries()) {
-        if (!currentTargetIds.has(targetId)) {
-            // If it wasn't in actions.close, it means it moved to lingeringTabs
-            // We need to remove it from openedTargets
-            if (!actions.close.some(a => a.targetId === targetId)) {
-                openedTargets.delete(targetId);
-            }
-        }
     }
-
-    if (actions.close.length > 0 || openedTargets.size !== actions.close.length) {
-        broadcastOpenedTargets();
+    for (const { target, rule } of actions.open) {
+        lingeringTabs = lingeringTabs.filter(info => {
+            if (!isRuleMatch(rule, info.title, info.url)) return true;
+            chrome.tabs.remove(info.tabId, () => void chrome.runtime.lastError);
+            return false;
+        });
+        openDevToolsTab(target, !!rule.autoFocus);
     }
-
-    // 5. Execute Opens
-    actions.open.forEach(a => {
-        const { target, rule } = a;
-        
-        // Mark as handled immediately to prevent double opening
-        autoOpenedHistory.add(target.id);
-
-        const doOpen = () => {
-            // Check for lingering tabs that match this rule and close them
-            const tabsToClose = [];
-            lingeringTabs = lingeringTabs.filter(tabInfo => {
-                if (isRuleMatch(rule, tabInfo.title, tabInfo.url)) {
-                    tabsToClose.push(tabInfo.tabId);
-                    return false; // Remove from lingeringTabs
-                }
-                return true; // Keep in lingeringTabs
-            });
-
-            tabsToClose.forEach(tid => chrome.tabs.remove(tid, () => { if(chrome.runtime.lastError){} }));
-
-            const fullUrl = getDevToolsUrl(target.devtoolsFrontendUrl);
-
-            // Check if a tab with this URL already exists (to prevent duplicates on reload)
-            chrome.tabs.query({ url: fullUrl }, (existingTabs) => {
-                if (existingTabs.length > 0) {
-                    const existingTab = existingTabs[0];
-                    openedTargets.set(target.id, { tabId: existingTab.id, title: target.title, url: target.url });
-                    broadcastOpenedTargets();
-                    return;
-                }
-
-                const shouldFocus = rule.autoFocus || false;
-
-                createDevToolsTab(fullUrl, shouldFocus, (tab) => {
-                    openedTargets.set(target.id, { tabId: tab.id, title: target.title, url: target.url });
-                    broadcastOpenedTargets();
-                });
-            });
-        };
-
-        // If we closed something in this cycle, give a small breathing room before opening
-        // This helps with the "Relaunch" scenario where the old window is closing and new one opening
-        if (actions.close.length > 0) {
-            setTimeout(doOpen, 200);
-        } else {
-            doOpen();
-        }
-    });
 }
 
 function connectToPackages(wsUrl) {
@@ -458,30 +391,6 @@ function broadcastOpenedTargets() {
     });
 }
 
-function openDevToolsTab(targetId, title, url, devtoolsFrontendUrl) {
-    const fullUrl = getDevToolsUrl(devtoolsFrontendUrl);
-
-    // Check if a tab with this URL already exists
-    chrome.tabs.query({ url: fullUrl }, (tabs) => {
-        if (tabs.length > 0) {
-            // Tab exists, focus it
-            const tab = tabs[0];
-            chrome.tabs.update(tab.id, { active: true });
-            chrome.windows.update(tab.windowId, { focused: true });
-            
-            // Update our internal state just in case
-            openedTargets.set(targetId, { tabId: tab.id, title, url });
-            broadcastOpenedTargets();
-        } else {
-            // Tab doesn't exist, create it
-            createDevToolsTab(fullUrl, true, (tab) => {
-                openedTargets.set(targetId, { tabId: tab.id, title, url });
-                broadcastOpenedTargets();
-            });
-        }
-    });
-}
-
 // Handle messages from Content Script
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.type === "GET_STATE") {
@@ -532,35 +441,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
     }
     if (request.type === "CLOSE_DEVTOOLS_TAB") {
-        const { targetId } = request;
-        if (openedTargets.has(targetId)) {
-            const info = openedTargets.get(targetId);
-            chrome.tabs.remove(info.tabId, () => {
-                if (chrome.runtime.lastError) {
-                    // Tab might be already closed
-                }
-                openedTargets.delete(targetId);
-                broadcastOpenedTargets();
-            });
-        }
+        const info = openedTargets.get(request.targetId);
+        if (info) chrome.tabs.remove(info.tabId, () => void chrome.runtime.lastError);
     }
     if (request.type === "OPEN_DEVTOOLS") {
-        const { targetId, url, title, devtoolsFrontendUrl } = request;
-        
-        if (openedTargets.has(targetId)) {
-            const info = openedTargets.get(targetId);
-            chrome.tabs.get(info.tabId, (tab) => {
-                if (chrome.runtime.lastError || !tab) {
-                    // Tab closed externally
-                    openDevToolsTab(targetId, title, url, devtoolsFrontendUrl);
-                } else {
-                    chrome.tabs.update(info.tabId, { active: true });
-                    chrome.windows.update(tab.windowId, { focused: true });
-                }
-            });
-        } else {
-            openDevToolsTab(targetId, title, url, devtoolsFrontendUrl);
-        }
+        openDevToolsTab({ ...request, id: request.targetId }, true);
     }
     if (request.type === "RELAUNCH_APP") {
         controlApp(request.appId, "Relaunch");
@@ -933,6 +818,7 @@ function updateActionPopup(tabId, url) {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.url) untrackTab(tabId, changeInfo.url);
     if (tab.url) {
         updateActionPopup(tabId, tab.url);
     }
