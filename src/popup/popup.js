@@ -90,7 +90,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (result.hiddenRules) {
             hiddenRules = result.hiddenRules;
-            renderHiddenList();
         }
         if (result.hiddenAppRules) {
             hiddenAppRules = result.hiddenAppRules;
@@ -98,6 +97,10 @@ document.addEventListener('DOMContentLoaded', () => {
         renderHiddenList();
         renderHiddenAppsList();
     });
+
+    function escapeHtml(text) {
+        return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
 
     function renderHiddenList() {
         if (hiddenRules.length === 0) {
@@ -108,7 +111,7 @@ document.addEventListener('DOMContentLoaded', () => {
         hiddenList.innerHTML = hiddenRules.map((rule, index) => `
             <div class="hidden-item">
                 <div class="hidden-info">
-                    <div class="hidden-title">${rule.niceName || rule.titlePattern || 'Any Title'}</div>
+                    <div class="hidden-title">${rule.niceName ? escapeHtml(rule.niceName) : rule.titlePattern || 'Any Title'}</div>
                     <div class="hidden-url">${rule.urlPattern || 'Any URL'}</div>
                 </div>
                 <button class="restore-btn" data-index="${index}" title="Restore this window">
@@ -139,7 +142,7 @@ document.addEventListener('DOMContentLoaded', () => {
         hiddenAppsList.innerHTML = hiddenAppRules.map((rule, index) => `
             <div class="hidden-item">
                 <div class="hidden-info">
-                    <div class="hidden-title">${(typeof rule === 'string' ? rule : rule.name) || rule.id || 'Unknown App'}</div>
+                    <div class="hidden-title">${escapeHtml((typeof rule === 'string' ? rule : rule.name) || rule.id || 'Unknown App')}</div>
                 </div>
                 <button class="restore-app-btn restore-btn" data-index="${index}" title="Restore this app">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
@@ -165,7 +168,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const showWindowsOfHiddenApps = showHiddenAppsWindowsCheckbox.checked;
         const showUnmatchedWindows = showUnmatchedCheckbox.checked;
         
-        if (pollingRate < 500) {
+        if (!(pollingRate >= 500)) {
             showStatus('Rate must be at least 500ms', 'error');
             return;
         }
@@ -175,8 +178,6 @@ document.addEventListener('DOMContentLoaded', () => {
             const newSettings = { ...currentSettings, pollingRate, showWindowsOfHiddenApps, showUnmatchedWindows };
             
             chrome.storage.local.set({ settings: newSettings }, () => {
-                // Notify background script to update immediately
-                chrome.runtime.sendMessage({ type: "SETTINGS_UPDATED", settings: newSettings });
                 showStatus('Saved', 'success');
             });
         });

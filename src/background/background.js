@@ -99,6 +99,7 @@ async function findAndConnectToPackages() {
             }
         } else {
             if (packagesTargetId) {
+                packagesSocket?.close();
                 packagesSocket = null;
                 packagesTargetId = null;
                 appState = []; // Clear state
@@ -114,6 +115,7 @@ async function findAndConnectToPackages() {
 
     } catch (err) {
         if (packagesTargetId || packagesSocket) {
+            packagesSocket?.close();
             packagesSocket = null;
             packagesTargetId = null;
             appState = [];
@@ -199,7 +201,6 @@ function checkAutoOpenRules(targets) {
     // 1. Identify Closes (Targets gone)
     for (const [targetId, info] of openedTargets.entries()) {
         if (!currentTargetIds.has(targetId)) {
-            const infoUrl = getRuleUrl(info.url);
             // Check if rule still exists for this target
             const matchingRule = autoOpenRules.find(rule => isRuleMatch(rule, info.title, info.url));
 
@@ -223,8 +224,6 @@ function checkAutoOpenRules(targets) {
 
         // Skip if previously auto-opened in this session (user might have closed it)
         if (autoOpenedHistory.has(target.id)) return;
-
-        const targetUrl = getRuleUrl(target.url);
 
         // Check if hidden by specific rule
         const isHiddenByRule = hiddenRules.some(rule => isRuleMatch(rule, target.title, target.url));
@@ -291,10 +290,7 @@ function checkAutoOpenRules(targets) {
             // Check for lingering tabs that match this rule and close them
             const tabsToClose = [];
             lingeringTabs = lingeringTabs.filter(tabInfo => {
-                const titleMatch = rule.titlePattern ? tabInfo.title === rule.titlePattern : true;
-                const urlMatch = rule.urlPattern ? tabInfo.url === rule.urlPattern : true;
-                
-                if (titleMatch && urlMatch) {
+                if (isRuleMatch(rule, tabInfo.title, tabInfo.url)) {
                     tabsToClose.push(tabInfo.tabId);
                     return false; // Remove from lingeringTabs
                 }
@@ -333,27 +329,18 @@ function checkAutoOpenRules(targets) {
     });
 }
 
-function decodeHtml(html) {
-    if (!html) return '';
-    return html
-        .replace(/&amp;/g, "&")
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&quot;/g, "\"")
-        .replace(/&#039;/g, "'");
-}
-
 function connectToPackages(wsUrl) {
     if (packagesSocket) {
         packagesSocket.close();
     }
 
-    packagesSocket = new WebSocket(wsUrl);
+    const socket = new WebSocket(wsUrl);
+    packagesSocket = socket;
 
-    packagesSocket.onopen = () => {
+    socket.onopen = () => {
         // Send Sanity Check
         const sanityScript = CdpScripts.getSanityCheckScript();
-        packagesSocket.send(JSON.stringify({
+        socket.send(JSON.stringify({
             id: 9001,
             method: "Runtime.evaluate",
             params: { expression: sanityScript, returnByValue: true }
@@ -362,7 +349,7 @@ function connectToPackages(wsUrl) {
         scrapeApps();
     };
 
-    packagesSocket.onmessage = (event) => {
+    socket.onmessage = (event) => {
         const data = JSON.parse(event.data);
         
         // Scraping result
@@ -406,7 +393,9 @@ function connectToPackages(wsUrl) {
         }
     };
 
-    packagesSocket.onclose = () => {
+    socket.onclose = () => {
+        // A replaced socket closes late and must not clear the state of its successor
+        if (packagesSocket !== socket) return;
         packagesSocket = null;
         packagesTargetId = null;
         appState = [];
@@ -575,7 +564,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         controlApp(request.appId, "Relaunch");
     }
     if (request.type === "CONTROL_APP") {
-        controlApp(request.appId, request.action, request.extra);
+        controlApp(request.appId, request.action);
     }
     if (request.type === "INSTALL_OPK") {
         clickPackageButton('.file-upload.opk button');
@@ -638,6 +627,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             autoOpenRules.push(newRule);
         } else {
             autoOpenRules[ruleIndex][flag] = value;
+            // Turning off Auto-Open also turns off Auto-Focus
+            if (flag === 'autoOpen' && !value) autoOpenRules[ruleIndex].autoFocus = false;
         }
         chrome.storage.local.set({autoOpenRules});
     }
@@ -723,6 +714,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             
         return true; // Async response
     }
+    if (request.type === "GET_CHANGELOG") {
+        fetch(chrome.runtime.getURL('CHANGELOG.md'))
+            .then(r => r.text())
+            .then(sendResponse);
+        return true; // Async response
+    }
     if (request.type === "FETCH_MANIFEST") {
         const { appId } = request;
         fetchManifestViaCDP(appId).then(data => {
@@ -781,13 +778,13 @@ function clickPackageButton(selector) {
     }));
 }
 
-function controlApp(appId, actionName, extraData) {
+function controlApp(appId, actionName) {
     if (!packagesSocket || packagesSocket.readyState !== WebSocket.OPEN) {
         console.error("Cannot control app: Socket not connected");
         return;
     }
     
-    const script = CdpScripts.getControlScript(appId, actionName, extraData);
+    const script = CdpScripts.getControlScript(appId, actionName);
     
     packagesSocket.send(JSON.stringify({
         id: 2001,
@@ -799,10 +796,7 @@ function controlApp(appId, actionName, extraData) {
 function openFolder(path) {
     if (!packagesSocket || packagesSocket.readyState !== WebSocket.OPEN) return;
     
-    // Escape backslashes for the JS string context
-    const escapedPath = path.replace(/\\/g, '\\\\');
-    
-    const script = CdpScripts.getOpenFolderScript(escapedPath);
+    const script = CdpScripts.getOpenFolderScript(path);
     
     packagesSocket.send(JSON.stringify({
         id: 3001,
@@ -901,7 +895,12 @@ function identifyOverwolfWindows(targets) {
 // Show Release Notes on Update
 chrome.runtime.onInstalled.addListener((details) => {
     if (details.reason === 'update') {
-        chrome.storage.local.set({ showChangelog: true });
+        chrome.storage.local.set({ showChangelog: true }, () => {
+            // An update disconnects open dashboards from the extension, so load them again
+            chrome.tabs.query({url: "http://localhost:54284/"}, (tabs) => {
+                tabs.forEach(tab => chrome.tabs.reload(tab.id));
+            });
+        });
     }
 });
 

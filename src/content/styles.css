@@ -481,7 +481,8 @@ h2 {
     display: inline-block;
 }
 
-.btn:disabled {
+.btn:disabled,
+.btn-icon-small:disabled {
     opacity: 0.5;
     cursor: not-allowed;
 }
